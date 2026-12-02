@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Carracho Client 1.1.14</title>
+  <link rel="stylesheet" href="../styles.css">
+  <style>
+    .release-page { width:min(calc(100% - 40px), 900px); margin:0 auto; padding:72px 0 110px; }
+    .release-page h1 { font-size:clamp(2.8rem,7vw,5rem); margin-bottom:28px; }
+    .release-page h2 { margin-top:54px; font-size:2rem; }
+    .release-page h3 { margin-top:34px; }
+    .release-page p, .release-page li { color:var(--muted-strong); }
+    .release-page code { padding:.12em .38em; border-radius:6px; background:rgba(255,255,255,.07); }
+    .release-page pre { margin:22px 0; border:1px solid var(--line); border-radius:16px; background:#070b12; }
+    .release-back { display:inline-flex; margin-bottom:34px; color:var(--orange-2); text-decoration:none; font-weight:700; }
+    .release-downloads { display:flex; flex-wrap:wrap; gap:12px; margin:0 0 36px; }
+  </style>
+</head>
+<body>
+  <main class="release-page">
+    <a class="release-back" href="../">← Carracho</a>
+    <nav class="release-downloads" aria-label="Downloads"><a class="button button-secondary" href="https://github.com/ProfDrLuigi/Carracho/releases" rel="noreferrer">Client downloads</a></nav>
+<h2>Carracho Client 1.1.14</h2>
+<h3>File deletion and server Trash</h3>
+<p>The Files browser shows when items are being moved to server Trash and gives the server time to finish a cross-filesystem copy before reporting failure. Successful deletes update the directory tree and search results. A confirmed batch remains associated with the original server when you switch bookmarks.</p>
+<p>The native Linux Server source also moves long Trash operations out of the control request loop. Other requests can be answered while a file is being copied. This part takes effect when the server is updated with a build containing the fix.</p>
+<h3>Quick View and Information shortcuts</h3>
+<p>In Files, press <strong>Space</strong> with a single item selected. Carracho previews supported small files, shows file information for other files, and lists the first entries of a folder without downloading it. Press <strong>Command-I</strong> to open the existing Information sheet for either a file or a folder.</p>
+<h3>Unread badges in Message Center and News</h3>
+<p>Opening a conversation clears the unread badge for all its displayed sessions, including grouped guest history. Sidebar and Dock badges update with the conversation list. News has a <strong>Mark All Read</strong> button that saves the current counts across categories on the active server. Later posts can still create unread badges.</p>
+<h3>Automatic connections and bookmark switching</h3>
+<p>Bookmarks configured to connect at launch can start without waiting for the main window to appear. Carracho keeps automatic reconnection work scheduled while the app is in the background. Switching between connected bookmarks restores the cached session without loading its password or drawing an empty workspace first.</p>
+<h3>Transfer list cleanup and long-running transfers</h3>
+<p><strong>Clean Up</strong> in the Transfers header removes successfully completed entries from the list. Active, queued, paused and recoverable transfers remain available. Uploads and downloads continue beyond 30 minutes as long as data is moving. Carracho closes the transfer after 30 minutes of inactivity.</p>
+  </main>
+</body>
+</html>

@@ -31,7 +31,7 @@ extension ViewController {
         let topBar = CarrachoBackgroundView()
         topBar.fillColor = CarrachoTheme.elevatedCard
         let topStack = horizontalStack([
-            pageIdentity, NSView(), newsRefreshButton, newsFontSizePopup, flatNews, newsPostButton,
+            pageIdentity, NSView(), newsMarkAllReadButton, newsRefreshButton, newsFontSizePopup, flatNews, newsPostButton,
         ], spacing: 10)
         topStack.translatesAutoresizingMaskIntoConstraints = false
         topBar.addSubview(topStack)
@@ -760,8 +760,9 @@ extension ViewController {
     }
 
     func updateNewsSidebarBadge() {
-        guard let button = sidebarButtons[.news] as? CarrachoSidebarButton else { return }
         let unread = totalNewsUnreadCount
+        newsMarkAllReadButton.isEnabled = unread > 0
+        guard let button = sidebarButtons[.news] as? CarrachoSidebarButton else { return }
         button.unreadBadgeCount = unread
         if unread > 0 {
             button.toolTip = unread == 1
@@ -818,6 +819,15 @@ extension ViewController {
         newsReadState.markRead(category: group, threadID: threadID, totalPosts: totalPosts)
         saveNewsReadState()
         reloadNewsTablesPreservingSelection(threadID: threadID)
+    }
+
+    @objc func markAllNewsRead(_ sender: Any?) {
+        guard client.isConnected, newsBadgesSupported else { return }
+        for (group, threads) in newsThreadsByCategory {
+            newsReadState.markAllRead(category: group, totals: newsThreadTotals(threads))
+        }
+        saveNewsReadState()
+        reloadNewsTablesPreservingSelection()
     }
 
     func markVisibleNewsThreadReadIfNeeded() {
@@ -886,8 +896,11 @@ extension ViewController {
             return
         }
         let group = groups[index]
-        client.requestNewsThreads(group: group) { [weak self] result in
-            guard let self else { return }
+        let target = client
+        let scope = newsReadScope
+        target.requestNewsThreads(group: group) { [weak self, weak target] result in
+            guard let self, let target, self.client === target, self.newsReadScope == scope,
+                  self.newsBadgeRefreshInFlight else { return }
             switch result {
             case let .success(threads):
                 self.updateNewsThreadSnapshot(group: group, threads: threads)
@@ -898,6 +911,7 @@ extension ViewController {
                 self.newsBadgesSupported = false
                 self.newsBadgeRefreshInFlight = false
                 self.stopNewsBadgePolling()
+                self.updateNewsSidebarBadge()
             }
         }
     }

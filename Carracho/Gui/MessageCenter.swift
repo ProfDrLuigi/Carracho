@@ -1451,11 +1451,16 @@ extension ViewController {
         }
 
         guard let conversationID = selectedPrivateConversationID,
-              var conversation = privateMessageConversations[conversationID],
-              conversation.unreadCount > 0 else { return }
-        conversation.unreadCount = 0
-        privateMessageConversations[conversationID] = conversation
-        persistPrivateConversation(conversationID)
+              let conversation = privateMessageConversations[conversationID] else { return }
+        markPrivateConversationRead(conversation)
+    }
+
+    func markPrivateConversationRead(_ conversation: PrivateMessageConversation) {
+        for var member in guestHistoryMembers(for: conversation) where member.unreadCount > 0 {
+            member.unreadCount = 0
+            privateMessageConversations[member.id] = member
+            persistPrivateConversation(member.id)
+        }
     }
 
     @objc func privateMessageConversationClicked(_ sender: NSTableView) {
@@ -1470,7 +1475,7 @@ extension ViewController {
             selectOfflineMessageCategory()
         case let .conversation(conversation):
             guard selectedPrivateConversationID == conversation.id,
-                  conversation.unreadCount > 0 else { return }
+                  guestHistoryMembers(for: conversation).contains(where: { $0.unreadCount > 0 }) else { return }
             selectPrivateConversation(conversation.id, focusComposer: false)
         }
     }
@@ -1488,14 +1493,10 @@ extension ViewController {
         if selectedPrivateConversationID != conversationID {
             privateMessageAttachments.imageIDs.forEach(deletePendingMedia)
             privateMessageAttachments.clear()
-        }
-        selectedPrivateConversationID = conversationID
-        if var conversation = privateMessageConversations[conversationID] {
-            conversation.unreadCount = 0
-            privateMessageConversations[conversationID] = conversation
-            persistPrivateConversation(conversationID)
             privateMessageComposer.string = conversation.draftText
         }
+        selectedPrivateConversationID = conversationID
+        markPrivateConversationRead(conversation)
         refreshPrivateMessageCenter(scrollToBottom: true)
         if focusComposer { view.window?.makeFirstResponder(privateMessageComposer) }
     }
@@ -1761,6 +1762,7 @@ extension ViewController {
     func refreshPrivateMessageCenter(scrollToBottom: Bool) {
         reconnectVisibleGuestPresenceIfNeeded()
         for userID in Array(liveUsers.keys) { updatePrivateConversationMetadata(userID) }
+        markVisibleMessageCenterSelectionReadIfNeeded()
         let rows = displayedMessageCenterRows
         isReloadingPrivateMessageTable = true
         privateMessageConversationTable.reloadData()

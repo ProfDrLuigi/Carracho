@@ -15,6 +15,9 @@ final class AuthenticatedTransferStream {
     private let modernChannel: CarrachoAEADChannel?
     private let transferNonce: Data?
     private var plaintextBuffer = Data()
+    private var inactivityTimer: DispatchSourceTimer?
+    private var inactivityInterval: TimeInterval = 0
+    private var inactivityDeadline: DispatchTime = .distantFuture
 
     init(connection: NWConnection, session: LegacyTransferSession, operation: UInt16, legacyMode: LegacyMode) throws {
         self.connection = connection
@@ -38,6 +41,38 @@ final class AuthenticatedTransferStream {
                                              versionWord: modernChannel == nil ? 0x01000000 : CarrachoModernCrypto.transferHelloVersion)
         if let transferNonce { value.append(transferNonce) }
         return value
+    }
+
+    // File transfer connections and their timeout callbacks run on the main queue.
+    func startInactivityTimeout(after interval: TimeInterval, onTimeout: @escaping () -> Void) {
+        stopInactivityTimeout()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        inactivityTimer = timer
+        inactivityInterval = interval
+        recordActivity()
+        timer.setEventHandler { [weak self] in
+            guard let self, let timer = self.inactivityTimer else { return }
+            if self.inactivityDeadline > .now() {
+                timer.schedule(deadline: self.inactivityDeadline)
+            } else {
+                self.stopInactivityTimeout()
+                onTimeout()
+            }
+        }
+        timer.schedule(deadline: inactivityDeadline)
+        timer.activate()
+    }
+
+    func stopInactivityTimeout() {
+        inactivityTimer?.setEventHandler(handler: nil)
+        inactivityTimer?.cancel()
+        inactivityTimer = nil
+    }
+
+    private func recordActivity() {
+        guard inactivityTimer != nil else { return }
+        // Update the deadline without scheduling a new timer for every block.
+        inactivityDeadline = .now() + inactivityInterval
     }
 
     func sendHello(completion: @escaping (Result<Void, Error>) -> Void) {
@@ -78,7 +113,7 @@ final class AuthenticatedTransferStream {
         }
         if count == 0 { completion(.success(Data())); return }
         if modernChannel == nil && legacyMode == .plain {
-            Self.receiveExactly(connection: connection, count: count, completion: completion)
+            receiveExactly(count, completion: completion)
             return
         }
         if plaintextBuffer.count >= count {
@@ -98,7 +133,7 @@ final class AuthenticatedTransferStream {
 
     private func readFrame(completion: @escaping (Result<Data, Error>) -> Void) {
         if let modernChannel {
-            Self.receiveExactly(connection: connection, count: CarrachoModernCrypto.frameHeaderLength) { headerResult in
+            receiveExactly(CarrachoModernCrypto.frameHeaderLength) { headerResult in
                 do {
                     let header = try headerResult.get()
                     var cursor = LegacyByteCursor(header)
@@ -107,7 +142,7 @@ final class AuthenticatedTransferStream {
                     guard length >= 0, length <= Self.maximumFramePayload else {
                         throw LegacyProtocolError.invalidLength("authenticated transfer frame exceeds 4 MiB")
                     }
-                    Self.receiveExactly(connection: self.connection, count: length + CarrachoModernCrypto.tagLength) { bodyResult in
+                    self.receiveExactly(length + CarrachoModernCrypto.tagLength) { bodyResult in
                         do {
                             var frame = header; frame.append(try bodyResult.get())
                             completion(.success(try modernChannel.open(frame, maximumCiphertextLength: Self.maximumFramePayload)))
@@ -118,7 +153,7 @@ final class AuthenticatedTransferStream {
             return
         }
 
-        Self.receiveExactly(connection: connection, count: 9) { headerResult in
+        receiveExactly(9) { headerResult in
             do {
                 let header = try headerResult.get()
                 var cursor = LegacyByteCursor(header)
@@ -129,7 +164,7 @@ final class AuthenticatedTransferStream {
                       encryptedLength.isMultiple(of: 8), encryptedLength <= Self.maximumFramePayload else {
                     throw LegacyProtocolError.invalidLength("invalid legacy encrypted transfer frame")
                 }
-                Self.receiveExactly(connection: self.connection, count: encryptedLength) { bodyResult in
+                self.receiveExactly(encryptedLength) { bodyResult in
                     do {
                         var frame = header; frame.append(try bodyResult.get())
                         completion(.success(try LegacyCryptoFraming.decodeTransferBlock(frame, key: self.session.key)))
@@ -141,19 +176,26 @@ final class AuthenticatedTransferStream {
 
     private func sendRaw(_ data: Data, completion: @escaping (Result<Void, Error>) -> Void) {
         connection.send(content: data, completion: .contentProcessed { error in
-            if let error { completion(.failure(error)) } else { completion(.success(())) }
+            if let error {
+                completion(.failure(error))
+            } else {
+                if !data.isEmpty { self.recordActivity() }
+                completion(.success(()))
+            }
         })
     }
 
-    static func receiveExactly(connection: NWConnection, count: Int,
-                               completion: @escaping (Result<Data, Error>) -> Void) {
+    private func receiveExactly(_ count: Int, completion: @escaping (Result<Data, Error>) -> Void) {
         if count == 0 { completion(.success(Data())); return }
         var buffer = Data()
         func pump() {
             let remaining = count - buffer.count
             guard remaining > 0 else { completion(.success(buffer)); return }
             connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { data, _, complete, error in
-                if let data { buffer.append(data) }
+                if let data, !data.isEmpty {
+                    self.recordActivity()
+                    buffer.append(data)
+                }
                 if let error { completion(.failure(error)) }
                 else if buffer.count == count { completion(.success(buffer)) }
                 else if complete { completion(.failure(LegacyProtocolError.truncated(expected: count, remaining: buffer.count))) }

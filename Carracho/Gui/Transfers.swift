@@ -71,7 +71,7 @@ extension ViewController {
         // actual content uses the normal workspace surface below it.
         let topBar = CarrachoBackgroundView()
         topBar.fillColor = CarrachoTheme.elevatedCard
-        let header = horizontalStack([title, NSView(), transferRefreshButton], spacing: 8)
+        let header = horizontalStack([title, NSView(), transferClearButton, transferRefreshButton], spacing: 8)
         header.translatesAutoresizingMaskIntoConstraints = false
         topBar.addSubview(header)
         let topDivider = CarrachoDividerView()
@@ -156,9 +156,7 @@ extension ViewController {
         let cleanupDivider = CarrachoDividerView()
         cleanupDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
         transferClearButton.bezelStyle = .rounded
-        let cleanupRow = horizontalStack([
-            transferAutoRemoveFinishedCheckbox, NSView(), transferClearButton,
-        ], spacing: 10)
+        let cleanupRow = horizontalStack([transferAutoRemoveFinishedCheckbox, NSView()], spacing: 10)
         let footer = horizontalStack([transferMonitorStatusLabel, NSView()], spacing: 8)
 
         let content = CarrachoBackgroundView()

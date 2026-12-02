@@ -286,6 +286,7 @@ verify_universal_app() {
 . "$ROOT/scripts/load-version.sh" client
 CLIENT_VERSION="$CARRACHO_VERSION"
 CLIENT_BUILD="$CARRACHO_BUILD"
+CLIENT_MINIMUM_MACOS="$(config_value "$VERSION_FILE" MACOSX_DEPLOYMENT_TARGET)"
 RELEASE_VERSION="$CARRACHO_RELEASE_VERSION"
 
 . "$ROOT/scripts/load-version.sh" server
@@ -355,6 +356,7 @@ python3 "$ROOT/scripts/release/render_release.py" \
     --release-version "$RELEASE_VERSION" \
     --client-version "$CLIENT_VERSION" \
     --client-build "$CLIENT_BUILD" \
+    --client-minimum-macos "${CLIENT_MINIMUM_MACOS:-10.15}" \
     --server-version "$SERVER_VERSION" \
     --server-build "$SERVER_BUILD" \
     --notes "$SOURCE_RELEASE_NOTES" \

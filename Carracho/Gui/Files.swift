@@ -4,11 +4,21 @@ import QuickLookUI
 
 final class CarrachoFilesTableView: NSTableView {
     var onSpacePressed: (() -> Bool)?
+    var onInfoPressed: (() -> Bool)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if window?.firstResponder === self, modifiers == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "i", onInfoPressed?() == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if modifiers.isEmpty,
-           event.charactersIgnoringModifiers == " ",
+           event.charactersIgnoringModifiers == " ", !event.isARepeat,
            onSpacePressed?() == true {
             return
         }
@@ -989,7 +999,7 @@ extension ViewController {
     func populateFileActionMenu(_ menu: NSMenu) {
         menu.removeAllItems()
         let selectionCount = selectedVisibleFileRows.count
-        let info = NSMenuItem(title: L("Information…"), action: #selector(editSelectedFileInfo(_:)), keyEquivalent: "")
+        let info = NSMenuItem(title: L("Information…"), action: #selector(editSelectedFileInfo(_:)), keyEquivalent: "i")
         info.target = self
         info.isEnabled = fileInfoButton.isEnabled
         menu.addItem(info)
@@ -1003,6 +1013,7 @@ extension ViewController {
             }
         }
         let preview = NSMenuItem(title: L("Quick View"), action: #selector(quickViewSelectedFile(_:)), keyEquivalent: " ")
+        preview.keyEquivalentModifierMask = []
         preview.target = self
         preview.isEnabled = fileQuickViewButton.isEnabled
         menu.addItem(preview)
@@ -2194,9 +2205,10 @@ extension ViewController {
         fileUploadButton.isEnabled = available && connected && fileTransferClient != nil && lastDirectory != nil && fileSearchResults == nil && canUpload
         fileNewFolderButton.isEnabled = available && connected && lastDirectory != nil && fileSearchResults == nil && canCreateFolder
         fileInfoButton.isEnabled = available && connected && selectedEntry != nil
-        fileQuickViewButton.isEnabled = available && connected && canDownload && fileTransferClient != nil && !isQuickViewPreparing &&
-            quickViewTransferTask == nil && selectedEntry.map(canQuickView) == true
-        fileDeleteButton.isEnabled = available && connected && canDeleteSelection
+        fileQuickViewButton.isEnabled = available && connected && selectedEntry != nil &&
+            !isQuickViewPreparing && quickViewTransferTask == nil
+        fileDeleteButton.isEnabled = available && connected && canDeleteSelection &&
+            !pendingFileDeleteClients.contains(ObjectIdentifier(client))
         updateFileBrowserPresentation()
     }
 
@@ -2275,12 +2287,12 @@ extension ViewController {
         return Self.quickViewExtension(forName: Self.macRomanString(entry.name)) != nil
     }
 
-    func cleanupQuickView(closePanel: Bool) {
+    func cleanupQuickView(closePanel: Bool, updateButtons: Bool = true) {
         quickViewGeneration &+= 1
         isQuickViewPreparing = false
         quickViewTransferTask?.cancel()
         quickViewTransferTask = nil
-        if closePanel, let panel = QLPreviewPanel.shared(), panel.isVisible {
+        if closePanel, QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
             panel.delegate = nil
             panel.dataSource = nil
             panel.orderOut(nil)
@@ -2290,13 +2302,13 @@ extension ViewController {
             try? FileManager.default.removeItem(at: directory)
             quickViewTemporaryDirectory = nil
         }
-        updateFileTransferButtons()
+        if updateButtons { updateFileTransferButtons() }
     }
 
     @objc func quickViewSelectedFile(_ sender: Any?) {
         guard fileQuickViewButton.isEnabled else { return }
         guard client.isConnected, let path = selectedServerItemPath,
-              let selected = selectedDownloadEntry, canQuickView(selected), !isQuickViewPreparing,
+              let selected = selectedDownloadEntry, !isQuickViewPreparing,
               quickViewTransferTask == nil else { return }
         cleanupQuickView(closePanel: true)
         isQuickViewPreparing = true
@@ -2304,25 +2316,40 @@ extension ViewController {
         let requestedPath = path
         fileQuickViewButton.isEnabled = false
         fileTransferLabel.stringValue = L("Preparing Quick View…")
+        if selected.isFolder && !selected.isSymbolicLink {
+            client.requestDirectory(pathData: path) { [weak self] result in
+                guard let self, generation == self.quickViewGeneration else { return }
+                do {
+                    let entries = try result.get().entries
+                    let title = Self.macRomanString(selected.name)
+                    let previewLimit = 200
+                    var lines = [title, LF("%@ items", String(entries.count)), ""]
+                    lines += entries.prefix(previewLimit).map { Self.macRomanString($0.name) + ($0.isFolder ? "/" : "") }
+                    if entries.count > previewLimit {
+                        lines.append(LF("Showing the first %@ items.", String(previewLimit)))
+                    }
+                    try self.showQuickViewSummary(lines, title: title)
+                } catch { self.showQuickViewError(error) }
+            }
+            return
+        }
         client.requestFileInfo(path: requestedPath) { [weak self] result in
             guard let self, generation == self.quickViewGeneration else { return }
             switch result {
-            case let .failure(error):
-                self.isQuickViewPreparing = false
-                self.updateFileTransferButtons()
-                self.fileTransferLabel.stringValue = ""
-                self.showError(LF("Quick View: %@", Self.displayMessage(for: error)))
+            case let .failure(error): self.showQuickViewError(error)
             case let .success(info):
                 let isFolder = (info.metadata.flags & LegacyDirectoryFlags.folder) != 0
                 let title = Self.macRomanString(info.name)
-                guard !isFolder,
+                guard !isFolder, self.canQuickView(selected),
+                      self.remotePermissionEnabled(LegacyAccountPermissionBit.download),
                       let suffix = Self.quickViewExtension(forName: title),
                       info.metadata.size <= Self.quickViewMaximumBytes,
                       let transfer = self.fileTransferClient else {
-                    self.isQuickViewPreparing = false
-                    self.updateFileTransferButtons()
-                    self.fileTransferLabel.stringValue = ""
-                    self.showError(L("Quick View is available only for .txt, .jpg, .png, .pdf, .html, .gif and .sh files up to 2 MB."))
+                    let size = self.cachedFileSizeString(info.metadata.size)
+                    var lines = [title, size]
+                    if !info.comment.isEmpty { lines += ["", Self.macRomanString(info.comment)] }
+                    do { try self.showQuickViewSummary(lines, title: title) }
+                    catch { self.showQuickViewError(error) }
                     return
                 }
 
@@ -2354,16 +2381,7 @@ extension ViewController {
                                       actualSize <= Self.quickViewMaximumBytes else {
                                     throw LegacyFileTransferError.fileTooLarge(maximumBytes: Self.quickViewMaximumBytes)
                                 }
-                                self.quickViewItem = CarrachoQuickLookItem(url: url, title: title)
-                                guard let panel = QLPreviewPanel.shared() else {
-                                    throw LegacyFileTransferError.localFile(L("Quick Look panel is unavailable."))
-                                }
-                                panel.dataSource = self
-                                panel.delegate = self
-                                panel.reloadData()
-                                panel.currentPreviewItemIndex = 0
-                                panel.makeKeyAndOrderFront(nil)
-                                self.fileTransferLabel.stringValue = LF("Quick View · %@", title)
+                                try self.showQuickView(url: url, title: title)
                             } catch {
                                 self.cleanupQuickView(closePanel: true)
                                 self.fileTransferLabel.stringValue = ""
@@ -2380,6 +2398,37 @@ extension ViewController {
                 }
             }
         }
+    }
+
+    private func showQuickViewSummary(_ lines: [String], title: String) throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CarrachoQuickView-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        quickViewTemporaryDirectory = directory
+        let url = directory.appendingPathComponent("preview.txt")
+        try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+        try showQuickView(url: url, title: title)
+    }
+
+    private func showQuickView(url: URL, title: String) throws {
+        guard let panel = QLPreviewPanel.shared() else {
+            throw LegacyFileTransferError.localFile(L("Quick Look panel is unavailable."))
+        }
+        quickViewItem = CarrachoQuickLookItem(url: url, title: title)
+        panel.dataSource = self
+        panel.delegate = self
+        panel.reloadData()
+        panel.currentPreviewItemIndex = 0
+        panel.makeKeyAndOrderFront(nil)
+        isQuickViewPreparing = false
+        updateFileTransferButtons()
+        fileTransferLabel.stringValue = LF("Quick View · %@", title)
+    }
+
+    private func showQuickViewError(_ error: Error) {
+        cleanupQuickView(closePanel: true)
+        fileTransferLabel.stringValue = ""
+        showError(LF("Quick View: %@", Self.displayMessage(for: error)))
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
@@ -2433,8 +2482,9 @@ extension ViewController {
 
     @objc func editSelectedFileInfo(_ sender: Any?) {
         guard client.isConnected, let path = selectedServerItemPath else { return }
-        client.requestFileInfo(path: path) { [weak self] result in
-            guard let self else { return }
+        let target = client
+        target.requestFileInfo(path: path) { [weak self, weak target] result in
+            guard let self, let target, self.client === target else { return }
             switch result {
             case let .failure(error):
                 self.appendLine("\n" + LF("File Info could not be loaded: %@", Self.displayMessage(for: error)))
@@ -2463,8 +2513,8 @@ extension ViewController {
                     canLabel: supportsLabels && canComment
                 )
                 self.fileInfoWindowController = controller
-                controller.onSave = { [weak self] name, comment, selectedMode, selectedLabel in
-                    guard let self else { return L("File Info could not be saved.") }
+                controller.onSave = { [weak self, weak target] name, comment, selectedMode, selectedLabel in
+                    guard let self, let target, self.client === target else { return L("File Info could not be saved.") }
                     guard let nameData = name.data(using: .macOSRoman), !nameData.isEmpty,
                           let commentData = comment.data(using: .macOSRoman) else {
                         return L("Name and comment must be representable in MacRoman.")
@@ -2503,7 +2553,11 @@ extension ViewController {
     }
 
     @objc func deleteSelectedServerItem(_ sender: Any?) {
-        guard client.isConnected, let window = view.window else { return }
+        guard fileDeleteButton.isEnabled, client.isConnected, let window = view.window,
+              window.attachedSheet == nil else { return }
+        let target = client
+        let targetID = ObjectIdentifier(target)
+        let bookmarkID = activeBookmarkConnectionID
         let selectedRows = selectedVisibleFileRows
         guard !selectedRows.isEmpty else { return }
 
@@ -2532,38 +2586,53 @@ extension ViewController {
         }
         alert.addButton(withTitle: L("Delete"))
         alert.addButton(withTitle: L("Cancel"))
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn, let self else { return }
-            self.deleteServerItems(plans, index: 0, failures: [])
+        alert.beginSheetModal(for: window) { [weak self, weak target] response in
+            guard response == .alertFirstButtonReturn, let self, let target,
+                  self.client === target, target.isConnected,
+                  self.pendingFileDeleteClients.insert(targetID).inserted else { return }
+            self.fileTransferLabel.stringValue = L("Moving to Server Trash…")
+            self.fileTransferLabel.toolTip = nil
+            self.updateFileTransferButtons()
+            DispatchQueue.main.async {
+                self.deleteServerItems(plans, using: target, bookmarkID: bookmarkID, index: 0, failures: [])
+            }
         }
     }
 
     private func deleteServerItems(_ plans: [(path: Data, entry: LegacyDirectoryEntry)],
+                                   using target: LegacyControlClient, bookmarkID: UUID?,
                                    index: Int, failures: [String]) {
-        guard index < plans.count else {
-            refreshCurrentServerDirectory()
+        guard index < plans.count, target.isConnected else {
+            pendingFileDeleteClients.remove(ObjectIdentifier(target))
+            guard client === target else { return }
+            updateFileTransferButtons()
+            let incomplete = failures.count + (plans.count - index)
+            fileTransferLabel.stringValue = incomplete == 0 ? L("Moved to Server Trash") :
+                LF("%@ of %@ selected items could not be deleted.", String(incomplete), String(plans.count))
+            fileTransferLabel.toolTip = failures.isEmpty ? nil : failures.joined(separator: "\n")
             if !failures.isEmpty {
-                appendLine("\n" + LF("%@ of %@ selected items could not be deleted.",
-                                      String(failures.count), String(plans.count)))
+                appendLine("\n" + fileTransferLabel.stringValue)
                 for failure in failures { appendLine("\n" + failure) }
             }
             return
         }
 
         let plan = plans[index]
-        client.deleteFile(path: plan.path) { [weak self] result in
-            guard let self else { return }
+        target.deleteFile(path: plan.path) { [weak self, weak target] result in
+            guard let self, let target else { return }
             var failures = failures
             switch result {
             case .success:
-                // Keep the inline-expanded tree coherent immediately. The final refresh below
-                // reconciles the complete directory/search state after the whole batch.
-                self.applySuccessfulRemoteDelete(path: plan.path, wasFolder: plan.entry.isFolder)
+                if self.client === target {
+                    self.applySuccessfulRemoteDelete(path: plan.path, wasFolder: plan.entry.isFolder)
+                } else if let bookmarkID, let context = self.bookmarkConnections[bookmarkID], context.client === target {
+                    context.completedFileDeletes.append((plan.path, plan.entry.isFolder))
+                }
             case let .failure(error):
                 failures.append(LF("Delete failed for %@: %@",
                                    LegacyPath.displayString(plan.path), Self.displayMessage(for: error)))
             }
-            self.deleteServerItems(plans, index: index + 1, failures: failures)
+            self.deleteServerItems(plans, using: target, bookmarkID: bookmarkID, index: index + 1, failures: failures)
         }
     }
 
@@ -2856,7 +2925,7 @@ extension ViewController {
         updateFileTransferButtons()
     }
 
-    private func applySuccessfulRemoteDelete(path: Data, wasFolder: Bool) {
+    func applySuccessfulRemoteDelete(path: Data, wasFolder: Bool) {
         let parent = LegacyPath.parent(of: path) ?? Data()
 
         func removeDeletedEntry(from listing: inout LegacyDirectoryListing) {

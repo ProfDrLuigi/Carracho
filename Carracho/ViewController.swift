@@ -626,6 +626,7 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
     }
 
     final class BookmarkConnectionContext {
+        var completedFileDeletes: [(path: Data, isFolder: Bool)] = []
         let bookmarkID: UUID
         let client: LegacyControlClient
         var snapshot: BookmarkSessionSnapshot?
@@ -714,6 +715,7 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
 
     var client = LegacyControlClient()
     var bookmarkConnections: [UUID: BookmarkConnectionContext] = [:]
+    var pendingFileDeleteClients: Set<ObjectIdentifier> = []
     var activeBookmarkConnectionID: UUID?
     let serverStateLoadQueue = DispatchQueue(label: "com.carracho.server-state-loader", qos: .userInitiated)
     var serverBackend: ModernServerBackend?
@@ -777,6 +779,8 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
     var autoReconnectAttempt = 0
     var startupBookmarkConnectionQueue: [UUID] = []
     var startupBookmarkConnectionInProgress: UUID?
+    private var automaticConnectionActivity: NSObjectProtocol?
+    private var deferredBookmarkPasswordID: UUID?
     let bookmarkStack = BookmarkReorderStackView()
     let serverBookmarkStore = ServerBookmarkStore()
     let trackerBookmarkStore = TrackerBookmarkStore()
@@ -1185,6 +1189,7 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
     let newsThreadSortPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let newsThreadActionsButton = NSButton()
     let newsRefreshButton = NSButton()
+    let newsMarkAllReadButton = NSButton(title: L("Mark All Read"), target: nil, action: nil)
     let newsReplyTextView = CarrachoMediaComposerTextView(frame: .zero)
     let newsReplyAttachments = CarrachoComposerAttachmentStrip()
     let newsReplyTargetLabel = NSTextField(labelWithString: "")
@@ -1440,6 +1445,7 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         transferProgressUIRefreshWorkItem?.cancel()
         advancedSearchIndexStatusTimer?.invalidate()
         autoReconnectWorkItem?.cancel()
+        if let automaticConnectionActivity { ProcessInfo.processInfo.endActivity(automaticConnectionActivity) }
         bookmarkConnections.values.forEach { $0.autoReconnectWorkItem?.cancel() }
         transferMonitorRefreshTimer?.invalidate()
         newsBadgeRefreshTimer?.invalidate()
@@ -1465,6 +1471,10 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         }
         NotificationCenter.default.addObserver(self, selector: #selector(applicationWillTerminate(_:)),
                                                name: NSApplication.willTerminateNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(messageWindowBecameVisible(_:)),
+                                               name: NSWindow.didBecomeKeyNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(messageWindowBecameVisible(_:)),
+                                               name: NSApplication.didBecomeActiveNotification, object: nil)
         configureClientCallbacks()
         renderWelcome()
         startTrackerRefreshTimer()
@@ -1473,6 +1483,7 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         // local state has already finished loading.
         startServerWhenBackendLoads = ProcessInfo.processInfo.arguments.contains("--start-server")
         loadModernServerState()
+        DispatchQueue.main.async { [weak self] in self?.processLaunchArguments() }
     }
 
     override func viewDidAppear() {
@@ -1503,7 +1514,9 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
             dump(self.view, "")
             try? lines.joined(separator: "\n").write(toFile: "/private/tmp/carracho-mockup-layout.txt", atomically: true, encoding: .utf8)
         }
+    }
 
+    private func processLaunchArguments() {
         if !didProcessLaunchArguments {
             didProcessLaunchArguments = true
             let arguments = ProcessInfo.processInfo.arguments
@@ -1550,6 +1563,12 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
                 DispatchQueue.main.async { [weak self] in self?.startLocalServer() }
             }
         }
+    }
+
+    @objc private func messageWindowBecameVisible(_ notification: Notification) {
+        guard isViewLoaded, NSApp.isActive, view.window?.isKeyWindow == true,
+              currentWorkspace == .messageCenter, privateMessageUnreadCount > 0 else { return }
+        refreshPrivateMessageCenter(scrollToBottom: false)
     }
 
     override func viewDidLayout() {
@@ -1621,6 +1640,11 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         fileTable.onSpacePressed = { [weak self] in
             guard let self, self.fileQuickViewButton.isEnabled else { return false }
             self.quickViewSelectedFile(nil)
+            return true
+        }
+        fileTable.onInfoPressed = { [weak self] in
+            guard let self, self.fileInfoButton.isEnabled else { return false }
+            self.editSelectedFileInfo(nil)
             return true
         }
         fileTable.registerForDraggedTypes([.fileURL, Self.remoteFileMovePasteboardType])
@@ -1777,7 +1801,6 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         transferShowInFinderButton.toolTip = L("Reveal an available local source or completed destination in Finder")
         transferClearButton.target = self
         transferClearButton.action = #selector(clearFinishedTransfers(_:))
-        transferClearButton.title = L("Remove Completed from List")
         transferClearButton.toolTip = L("Remove successfully completed transfers from this list only")
         transferClearButton.isEnabled = false
         transferAutoRemoveFinishedCheckbox.title = L("Automatically remove completed transfers from list")
@@ -2172,6 +2195,10 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
                              buttonSize: 30)
         newsRefreshButton.target = self
         newsRefreshButton.action = #selector(refreshCurrentNews(_:))
+        newsMarkAllReadButton.bezelStyle = .rounded
+        newsMarkAllReadButton.target = self
+        newsMarkAllReadButton.action = #selector(markAllNewsRead(_:))
+        newsMarkAllReadButton.isEnabled = false
 
         newsThreadSortPopup.addItems(withTitles: [L("Latest Activity"), L("Title"), L("Author"), L("Replies")])
         newsThreadSortPopup.selectItem(at: 0)
@@ -3755,7 +3782,6 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
             markVisibleNewsThreadReadIfNeeded()
             view.window?.makeFirstResponder(newsTable)
         case .messageCenter:
-            markVisibleMessageCenterSelectionReadIfNeeded()
             refreshPrivateMessageCenter(scrollToBottom: false)
             if selectedPrivateConversationID != nil { view.window?.makeFirstResponder(privateMessageComposer) }
             else { view.window?.makeFirstResponder(privateMessageConversationTable) }
@@ -4059,11 +4085,11 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
 
     /// Clears the shared views without cancelling any transfer task belonging to the
     /// session that was just parked. Those objects remain retained by its snapshot.
-    func clearPresentationForBookmarkSwitch() {
+    func clearPresentationForBookmarkSwitch(refreshViews: Bool = true) {
         let previousPersistenceSuppression = suppressTransferMonitorPersistence
         suppressTransferMonitorPersistence = true
         defer { suppressTransferMonitorPersistence = previousPersistenceSuppression }
-        cleanupQuickView(closePanel: true)
+        cleanupQuickView(closePanel: true, updateButtons: refreshViews)
         flatNewsWindowController?.close()
         flatNewsWindowController = nil
         transferQueueRetryWorkItem?.cancel()
@@ -4235,10 +4261,12 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         fileSearchField.stringValue = ""
         fileTransferLabel.stringValue = ""
         currentWorkspace = .overview
-        placeSharedWorkspaceCards(for: .overview)
-        tabView.selectTabViewItem(withIdentifier: Workspace.overview.deckIdentifier)
-        refreshTransferMonitorUI()
-        reloadCatalogViews()
+        if refreshViews {
+            placeSharedWorkspaceCards(for: .overview)
+            tabView.selectTabViewItem(withIdentifier: Workspace.overview.deckIdentifier)
+            refreshTransferMonitorUI()
+            reloadCatalogViews()
+        }
         adminAccountTable.reloadData()
         updateAdminSelectionButtons()
     }
@@ -4327,7 +4355,8 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         activeAvatarIdentity = snapshot.activeAvatarIdentity
         deferredInteractiveEvents = snapshot.deferredInteractiveEvents
         detailsTextView.string = snapshot.detailsText
-        refreshPrivateMessageCenter(scrollToBottom: false)
+        privateMessageComposer.string = selectedPrivateConversationID.flatMap { privateMessageConversations[$0]?.draftText } ?? ""
+        if snapshot.workspace != .messageCenter { refreshPrivateMessageCenter(scrollToBottom: false) }
         if let banner = currentBanner {
             rightBannerImageView.image = banner.imageData.isEmpty ? nil : NSImage(data: banner.imageData)
         } else {
@@ -4723,14 +4752,21 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
             shouldCapture = context.snapshot == nil
         }
         if shouldCapture {
+            if let selectedPrivateConversationID {
+                privateMessageConversations[selectedPrivateConversationID]?.draftText = privateMessageComposer.string
+            }
             context.snapshot = captureActiveBookmarkSession()
         }
 
-        if let snapshot = context.snapshot {
-            persistTransferMonitorSession(bookmarkID: id, items: snapshot.transferMonitorItems,
-                                          order: snapshot.transferMonitorOrder,
-                                          operations: snapshot.clientTransferOperations,
-                                          selectedTransferID: snapshot.selectedTransferID)
+        if context.snapshot != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak context] in
+                guard let self, let context, self.bookmarkConnections[id] === context,
+                      self.activeBookmarkConnectionID != id, let current = context.snapshot else { return }
+                self.persistTransferMonitorSession(bookmarkID: id, items: current.transferMonitorItems,
+                                                   order: current.transferMonitorOrder,
+                                                   operations: current.clientTransferOperations,
+                                                   selectedTransferID: current.selectedTransferID)
+            }
         }
         clearBookmarkNotifications(for: context)
         startBackgroundNewsPolling(for: context)
@@ -4744,7 +4780,7 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
            !confirmTrackerChangesCanBeAbandoned() { return }
         if activeBookmarkConnectionID == bookmark.id {
             selectedBookmarkID = bookmark.id
-            apply(bookmark: bookmark)
+            apply(bookmark: bookmark, loadPassword: !client.isConnected)
             if currentWorkspace == .trackerBrowser {
                 let returnWorkspace = serverWorkspaceBeforeTracker ?? .overview
                 selectWorkspace(returnWorkspace)
@@ -4796,8 +4832,8 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
             client.disconnect()
         }
 
-        clearPresentationForBookmarkSwitch()
         let context = bookmarkConnectionContext(for: bookmark.id)
+        clearPresentationForBookmarkSwitch(refreshViews: !(context.client.isConnected && context.snapshot != nil))
         stopBackgroundNewsPolling(for: context)
         clearBookmarkNotifications(for: context)
         activeBookmarkConnectionID = bookmark.id
@@ -4815,7 +4851,7 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         autoReconnectAttempt = 0
         configureClientCallbacks(for: client, bookmarkID: bookmark.id)
         saveServerBookmarks()
-        apply(bookmark: bookmark)
+        apply(bookmark: bookmark, loadPassword: !client.isConnected)
 
         let connectionIsInFlight: Bool
         switch client.state {
@@ -4825,6 +4861,12 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
 
         if (client.isConnected || connectionIsInFlight), let snapshot = context.snapshot {
             restoreBookmarkSession(snapshot)
+            let completedFileDeletes = context.completedFileDeletes
+            context.completedFileDeletes.removeAll()
+            for entry in completedFileDeletes { applySuccessfulRemoteDelete(path: entry.path, wasFolder: entry.isFolder) }
+            if pendingFileDeleteClients.contains(ObjectIdentifier(client)) {
+                fileTransferLabel.stringValue = L("Moving to Server Trash…")
+            }
             let queued = context.pendingEvents
             context.pendingEvents.removeAll()
             for event in queued { handle(event) }
@@ -5370,6 +5412,7 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
 
     func connectNextBookmarkAtLaunch() {
         guard startupBookmarkConnectionInProgress == nil else { return }
+        defer { updateAutomaticConnectionActivity() }
 
         while !startupBookmarkConnectionQueue.isEmpty {
             let bookmarkID = startupBookmarkConnectionQueue.removeFirst()
@@ -5401,6 +5444,25 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         startupBookmarkConnectionInProgress = nil
         DispatchQueue.main.async { [weak self] in
             self?.connectNextBookmarkAtLaunch()
+        }
+    }
+
+    private func updateAutomaticConnectionActivity() {
+        let monitoring = startupBookmarkConnectionInProgress != nil || !startupBookmarkConnectionQueue.isEmpty ||
+            autoReconnectBookmarkID != nil || serverBookmarks.contains { bookmark in
+                guard bookmark.autoReconnect, let context = bookmarkConnections[bookmark.id] else { return false }
+                if context.autoReconnectWorkItem != nil { return true }
+                switch context.client.state {
+                case .connecting, .handshaking, .authenticating, .connected: return true
+                default: return false
+                }
+            }
+        if monitoring && automaticConnectionActivity == nil {
+            automaticConnectionActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Automatic Carracho server connections")
+        } else if !monitoring, let activity = automaticConnectionActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            automaticConnectionActivity = nil
         }
     }
 
@@ -5621,11 +5683,17 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
         apply(bookmark: bookmark)
     }
 
-    func apply(bookmark: ServerBookmark) {
+    func apply(bookmark: ServerBookmark, loadPassword: Bool = true) {
         hostField.stringValue = bookmark.host
         portField.stringValue = String(bookmark.port)
         loginField.stringValue = bookmark.login
         nicknameField.stringValue = effectiveNickname(for: bookmark)
+        deferredBookmarkPasswordID = loadPassword ? nil : bookmark.id
+        guard loadPassword else {
+            passwordField.stringValue = ""
+            refreshShellChrome()
+            return
+        }
         do {
             passwordField.stringValue = try serverBookmarkKeychain.password(for: bookmark.id) ?? ""
         } catch {
@@ -5758,6 +5826,7 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
 
     func reloadBookmarkStack() {
         defer { updateDockPrivateMessageBadge() }
+        updateAutomaticConnectionActivity()
         for view in bookmarkStack.arrangedSubviews {
             bookmarkStack.removeArrangedSubview(view)
             view.removeFromSuperview()
@@ -6456,6 +6525,20 @@ final class ViewController: NSViewController, NSTableViewDataSource, NSTableView
             clearBookmarkConnectingIndicatorAfterRejectedAttempt()
             showError(L("Enter a server name or IP address."))
             return
+        }
+
+        if passwordField.stringValue.isEmpty, let bookmarkID = deferredBookmarkPasswordID,
+           let bookmark = serverBookmarks.first(where: { $0.id == bookmarkID }),
+           bookmark.host.caseInsensitiveCompare(host) == .orderedSame, bookmark.port == port,
+           bookmark.login == loginField.stringValue {
+            do {
+                passwordField.stringValue = try serverBookmarkKeychain.password(for: bookmarkID) ?? ""
+                deferredBookmarkPasswordID = nil
+            } catch {
+                clearBookmarkConnectingIndicatorAfterRejectedAttempt()
+                showError(LF("Bookmark Keychain: %@", Self.displayMessage(for: error)))
+                return
+            }
         }
 
         if connectingBookmarkID == nil,

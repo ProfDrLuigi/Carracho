@@ -297,6 +297,9 @@ typedef struct cr_session {
     int fd;
     char peer_ip[INET_ADDRSTRLEN];
     pthread_mutex_t send_mutex;
+    pthread_t file_delete_thread;
+    int file_delete_thread_started;
+    int file_delete_finished;
     int closed;
     int local_only; /* synthetic in-process user; never writes to a control socket */
     int authenticated;
@@ -2937,8 +2940,15 @@ static int move_path_allowing_cross_device(const char *source, const char *dest,
     if (errno != EXDEV)
         return -1;
 
+    struct stat original, current;
+    if (lstat(source, &original))
+        return -1;
     if (copy_path_for_trash(source, dest))
         return -1;
+    if (lstat(source, &current) || current.st_dev != original.st_dev || current.st_ino != original.st_ino) {
+        log_msg("Trash copy retained because the source changed during the copy: %s -> %s", source, dest);
+        return -1;
+    }
 
     if (recursive_remove_path(source)) {
         /*
@@ -2969,43 +2979,119 @@ static int handle_create_folder(cr_session*s,const cr_packet*p){
     if(!account_perm(s,PERM_CREATE_FOLDERS))return send_error(s,p->transaction_id,1);
     const cr_tlv*parent=cr_packet_field(p,1),*flagsf=cr_packet_field(p,2),*name=cr_packet_field(p,3);if(!flagsf||flagsf->length!=2||!name||validate_legacy_leaf(name->value,name->length,0xfa))return send_error(s,p->transaction_id,1);const uint8_t*pp=parent?parent->value:NULL;size_t pl=parent?parent->length:0;char parent_fs[PATH_MAX];if(resolve_legacy_path_ex(s->server,s,pp,pl,parent_fs,sizeof(parent_fs),1))return send_error(s,p->transaction_id,1);int folder=0;if(resource_kind(parent_fs,&folder,NULL,NULL)||!folder)return send_error(s,p->transaction_id,1);uint8_t child[4096];size_t cl=0;if(build_legacy_child(pp,pl,name->value,name->length,child,&cl))return send_error(s,p->transaction_id,1);char target[PATH_MAX];if(resolve_legacy_path_ex(s->server,s,child,cl,target,sizeof(target),0)||mkdir(target,0755))return send_error(s,p->transaction_id,1);cr_file_metadata m;cr_file_metadata_init(&m);m.flags=cr_read_be16(flagsf->value)&~DIR_FLAG_FOLDER;cr_now_iso8601(m.created_at);m.has_created_at=1;if(cr_file_metadata_set(session_metadata_store(s->server,s),child,cl,&m)){rmdir(target);return send_error(s,p->transaction_id,1);}if(file_search_index_incremental_available(s->server)&&!session_uses_legacy_files_root(s->server,s)&&!s->files_root_path[0]&&cr_file_search_index_upsert_subtree(&s->server->file_index,target,child,cl,&s->server->metadata,&s->server->search_index_exclusions)){log_msg("File-search index update failed for created folder");invalidate_file_search_index(s->server,"incremental folder update failure");}log_msg("Folder created: %s",target);return send_task_complete(s,p->transaction_id);
 }
-static int handle_delete_file(cr_session*s,const cr_packet*p){
-    const cr_tlv*pf=cr_packet_field(p,1);
-    if(!pf||!pf->length)return send_error(s,p->transaction_id,1);
-    if(!account_perm(s,PERM_VIEW_DROPBOXES)&&path_is_inside_dropbox(s->server,s,pf->value,pf->length))
-        return send_error(s,p->transaction_id,1);
-
+typedef struct cr_file_delete_job {
+    cr_session *session;
+    cr_file_metadata_store *metadata;
+    uint32_t transaction_id;
+    uint8_t path[4096];
+    size_t path_len;
     char source[PATH_MAX];
-    if(resolve_legacy_path_ex(s->server,s,pf->value,pf->length,source,sizeof(source),1))
-        return send_error(s,p->transaction_id,1);
+    dev_t device;
+    ino_t inode;
+    int folder;
+    int update_index;
+} cr_file_delete_job;
 
-    int folder=0;
-    if(resource_kind(source,&folder,NULL,NULL)||!can_delete(s,folder))
-        return send_error(s,p->transaction_id,1);
-    if(mkdir(s->server->trash_root,0755)&&errno!=EEXIST)
-        return send_error(s,p->transaction_id,1);
+static pthread_mutex_t trash_operation_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int move_file_delete_to_trash(const cr_file_delete_job *job) {
+    cr_server *server = job->session->server;
+    struct stat current;
+    if (lstat(job->source, &current) || current.st_dev != job->device || current.st_ino != job->inode)
+        return -1;
+
+    if (mkdir(server->trash_root, 0755) && errno != EEXIST)
+        return -1;
 
     char dest[PATH_MAX];
-    int cross_device=0;
-    if(unique_trash_path(s->server,source,dest,sizeof(dest))||
-       move_path_allowing_cross_device(source,dest,&cross_device))
-        return send_error(s,p->transaction_id,1);
+    int cross_device = 0;
+    if (unique_trash_path(server, job->source, dest, sizeof(dest)) ||
+        move_path_allowing_cross_device(job->source, dest, &cross_device))
+        return -1;
 
-    if(cr_file_metadata_remove(session_metadata_store(s->server,s),pf->value,pf->length,folder)){
-        if(move_path_allowing_cross_device(dest,source,NULL))
-            log_msg("Delete rollback failed after metadata error: %s -> %s",dest,source);
-        return send_error(s,p->transaction_id,1);
+    if (cr_file_metadata_remove(job->metadata, job->path, job->path_len, job->folder)) {
+        if (move_path_allowing_cross_device(dest, job->source, NULL))
+            log_msg("Delete rollback failed after metadata error: %s -> %s", dest, job->source);
+        return -1;
     }
-
-    if(file_search_index_incremental_available(s->server)&&
-       !session_uses_legacy_files_root(s->server,s)&&!s->files_root_path[0]&&
-       cr_file_search_index_remove_subtree(&s->server->file_index,pf->value,pf->length)){
+    if (job->update_index && file_search_index_incremental_available(server) &&
+        cr_file_search_index_remove_subtree(&server->file_index, job->path, job->path_len)) {
         log_msg("File-search index delete failed");
-        invalidate_file_search_index(s->server,"incremental delete failure");
+        invalidate_file_search_index(server, "incremental delete failure");
     }
-    if(cross_device)
-        log_msg("Moved to server Trash across filesystems: %s -> %s",source,dest);
-    return send_task_complete(s,p->transaction_id);
+    if (cross_device)
+        log_msg("Moved to server Trash across filesystems: %s -> %s", job->source, dest);
+    return 0;
+}
+
+static void *file_delete_main(void *opaque) {
+    cr_file_delete_job *job = opaque;
+    cr_session *session = job->session;
+    pthread_mutex_lock(&trash_operation_mutex);
+    int result = move_file_delete_to_trash(job);
+    pthread_mutex_unlock(&trash_operation_mutex);
+
+    pthread_mutex_lock(&session->server->mutex);
+    if (!session->closed) {
+        if (result) send_error(session, job->transaction_id, 1);
+        else send_task_complete(session, job->transaction_id);
+    }
+    session->file_delete_finished = 1;
+    pthread_mutex_unlock(&session->server->mutex);
+    free(job);
+    return NULL;
+}
+
+static int handle_delete_file(cr_session *s, const cr_packet *p) {
+    cr_file_delete_job job = {0};
+    const cr_tlv *path = cr_packet_field(p, 1);
+    if (!path || !path->length || path->length > sizeof(job.path))
+        return send_error(s, p->transaction_id, 1);
+    if (!account_perm(s, PERM_VIEW_DROPBOXES) && path_is_inside_dropbox(s->server, s, path->value, path->length))
+        return send_error(s, p->transaction_id, 1);
+    if (resolve_legacy_path_ex(s->server, s, path->value, path->length, job.source, sizeof(job.source), 1))
+        return send_error(s, p->transaction_id, 1);
+
+    struct stat current;
+    if (resource_kind(job.source, &job.folder, NULL, NULL) || !can_delete(s, job.folder) || lstat(job.source, &current))
+        return send_error(s, p->transaction_id, 1);
+
+    job.session = s;
+    job.metadata = session_metadata_store(s->server, s);
+    job.transaction_id = p->transaction_id;
+    job.path_len = path->length;
+    job.device = current.st_dev;
+    job.inode = current.st_ino;
+    job.update_index = !session_uses_legacy_files_root(s->server, s) && !s->files_root_path[0];
+    memcpy(job.path, path->value, path->length);
+
+    // Keep no-reply Classic operations ordered on the control connection.
+    if (!p->transaction_id) {
+        pthread_mutex_lock(&trash_operation_mutex);
+        int result = move_file_delete_to_trash(&job);
+        pthread_mutex_unlock(&trash_operation_mutex);
+        return result ? send_error(s, 0, 1) : 0;
+    }
+
+    if (s->file_delete_thread_started) {
+        pthread_mutex_lock(&s->server->mutex);
+        int finished = s->file_delete_finished;
+        pthread_mutex_unlock(&s->server->mutex);
+        if (!finished) return send_error(s, p->transaction_id, 1);
+        pthread_join(s->file_delete_thread, NULL);
+        s->file_delete_thread_started = 0;
+    }
+
+    cr_file_delete_job *pending = malloc(sizeof(*pending));
+    if (!pending) return send_error(s, p->transaction_id, 1);
+    *pending = job;
+    s->file_delete_finished = 0;
+    if (pthread_create(&s->file_delete_thread, NULL, file_delete_main, pending)) {
+        free(pending);
+        return send_error(s, p->transaction_id, 1);
+    }
+    s->file_delete_thread_started = 1;
+    return 0;
 }
 static int handle_file_info(cr_session*s,const cr_packet*p){const cr_tlv*pf=cr_packet_field(p,1);if(!pf||!pf->length)return send_error(s,p->transaction_id,1);if(!account_perm(s,PERM_VIEW_DROPBOXES)&&path_is_inside_dropbox(s->server,s,pf->value,pf->length))return send_error(s,p->transaction_id,1);char path[PATH_MAX];struct stat st;int folder=0;if(resolve_legacy_path_ex(s->server,s,pf->value,pf->length,path,sizeof(path),1)||resource_kind(path,&folder,NULL,&st))return send_error(s,p->transaction_id,1);cr_file_metadata m;int found=0;if(cr_file_metadata_get(session_metadata_store(s->server,s),pf->value,pf->length,&m,&found))return send_error(s,p->transaction_id,1);uint8_t meta[30];memset(meta,0,sizeof(meta));cr_write_be16(meta,(uint16_t)(m.flags|(folder?DIR_FLAG_FOLDER:0)));uint64_t sz=folder?0:(uint64_t)(st.st_size<0?0:st.st_size);cr_write_be32(meta+2,sz>UINT32_MAX?UINT32_MAX:(uint32_t)sz);cr_write_be32(meta+6,m.has_created_at?cr_iso8601_to_mac_timestamp(m.created_at):stat_mac_time(st.st_mtime));cr_write_be32(meta+10,stat_mac_time(st.st_mtime));memcpy(meta+14,m.finder_info,16);const uint8_t*leaf=NULL;size_t ll=0;if(legacy_leaf(pf->value,pf->length,&leaf,&ll)){cr_file_metadata_free(&m);return send_error(s,p->transaction_id,1);}uint8_t size64[8];cr_write_be64(size64,sz);cr_tlv_out f[6];size_t n=0;f[n++]=(cr_tlv_out){1,pf->value,pf->length};f[n++]=(cr_tlv_out){2,leaf,(uint16_t)ll};f[n++]=(cr_tlv_out){3,meta,30};f[n++]=(cr_tlv_out){4,m.comment,(uint16_t)m.comment_len};if(s->modern_transport){f[n++]=(cr_tlv_out){FILE_LABEL_FIELD,&m.label,1};f[n++]=(cr_tlv_out){FILE_INFO_SIZE_FIELD,size64,8};}int rc=session_send(s,CMD_MOVE_FILE,p->transaction_id,f,n);cr_file_metadata_free(&m);return rc;}
 static int handle_set_file_info(cr_session*s,const cr_packet*p){const cr_tlv*pf=cr_packet_field(p,1),*name=cr_packet_field(p,2),*flagsf=cr_packet_field(p,3),*comment=cr_packet_field(p,4),*labelf=s->modern_transport?cr_packet_field(p,FILE_LABEL_FIELD):NULL;if(!pf||!pf->length||!name||validate_legacy_leaf(name->value,name->length,0x200)||!flagsf||flagsf->length!=2||!comment||comment->length>255||(labelf&&(labelf->length!=1||labelf->value[0]>7)))return send_error(s,p->transaction_id,1);if(!account_perm(s,PERM_VIEW_DROPBOXES)&&path_is_inside_dropbox(s->server,s,pf->value,pf->length))return send_error(s,p->transaction_id,1);char source[PATH_MAX];int folder=0;struct stat st;if(resolve_legacy_path_ex(s->server,s,pf->value,pf->length,source,sizeof(source),1)||resource_kind(source,&folder,NULL,&st))return send_error(s,p->transaction_id,1);cr_file_metadata m;int found=0;if(cr_file_metadata_get(session_metadata_store(s->server,s),pf->value,pf->length,&m,&found))return send_error(s,p->transaction_id,1);const uint8_t*oldleaf=NULL;size_t oldlen=0;if(legacy_leaf(pf->value,pf->length,&oldleaf,&oldlen)){cr_file_metadata_free(&m);return send_error(s,p->transaction_id,1);}uint16_t requested=(uint16_t)(cr_read_be16(flagsf->value)&~DIR_FLAG_FOLDER),oldflags=(uint16_t)(m.flags&~DIR_FLAG_FOLDER);int rename_req=oldlen!=name->length||memcmp(oldleaf,name->value,oldlen),comment_req=m.comment_len!=comment->length||(m.comment_len&&memcmp(m.comment,comment->value,m.comment_len)),flags_req=folder&&requested!=oldflags,label_req=labelf&&m.label!=labelf->value[0];if((rename_req&&!can_rename(s,folder))||(comment_req&&!can_comment(s,folder))||(label_req&&!can_comment(s,folder))||(flags_req&&!account_perm(s,PERM_CHANGE_FOLDER_MODE))){cr_file_metadata_free(&m);return send_error(s,p->transaction_id,1);}uint8_t final_path[4096];size_t final_len=pf->length;memcpy(final_path,pf->value,pf->length);char final_fs[PATH_MAX];strcpy(final_fs,source);if(rename_req){size_t parent_len=legacy_parent_length(pf->value,pf->length);if(build_legacy_child(pf->value,parent_len,name->value,name->length,final_path,&final_len)||resolve_legacy_path_ex(s->server,s,final_path,final_len,final_fs,sizeof(final_fs),0)||rename(source,final_fs)){cr_file_metadata_free(&m);return send_error(s,p->transaction_id,1);}if(cr_file_metadata_move(session_metadata_store(s->server,s),pf->value,pf->length,final_path,final_len,folder)){rename(final_fs,source);cr_file_metadata_free(&m);return send_error(s,p->transaction_id,1);}}
@@ -3019,7 +3105,33 @@ static int handle_set_file_label(cr_session*s,const cr_packet*p){
 }
 
 static int handle_move_file(cr_session*s,const cr_packet*p){const cr_tlv*src=cr_packet_field(p,1),*dst=cr_packet_field(p,2);if(!src||!src->length||!dst||!dst->length||(src->length==dst->length&&!memcmp(src->value,dst->value,src->length)))return send_error(s,p->transaction_id,1);if(!account_perm(s,PERM_VIEW_DROPBOXES)&&path_is_inside_dropbox(s->server,s,src->value,src->length))return send_error(s,p->transaction_id,1);char source[PATH_MAX],dest[PATH_MAX];int folder=0;if(resolve_legacy_path_ex(s->server,s,src->value,src->length,source,sizeof(source),1)||resource_kind(source,&folder,NULL,NULL)||!can_move(s,folder))return send_error(s,p->transaction_id,1);if(folder&&dst->length>src->length&&!memcmp(dst->value,src->value,src->length)&&dst->value[src->length]==1)return send_error(s,p->transaction_id,1);const uint8_t*leaf=NULL;size_t ll=0;if(legacy_leaf(dst->value,dst->length,&leaf,&ll)||validate_legacy_leaf(leaf,ll,0x200)||resolve_legacy_path_ex(s->server,s,dst->value,dst->length,dest,sizeof(dest),0))return send_error(s,p->transaction_id,1);size_t parent_len=legacy_parent_length(dst->value,dst->length);char parent[PATH_MAX];int parent_folder=0;if(resolve_legacy_path_ex(s->server,s,dst->value,parent_len,parent,sizeof(parent),1)||resource_kind(parent,&parent_folder,NULL,NULL)||!parent_folder||rename(source,dest))return send_error(s,p->transaction_id,1);if(cr_file_metadata_move(session_metadata_store(s->server,s),src->value,src->length,dst->value,dst->length,folder)){rename(dest,source);return send_error(s,p->transaction_id,1);}if(file_search_index_incremental_available(s->server)&&!session_uses_legacy_files_root(s->server,s)&&!s->files_root_path[0]&&cr_file_search_index_move_subtree(&s->server->file_index,src->value,src->length,dst->value,dst->length,dest,&s->server->metadata,&s->server->search_index_exclusions)){log_msg("File-search index move failed");invalidate_file_search_index(s->server,"incremental move failure");}return send_task_complete(s,p->transaction_id);}
-static int handle_empty_trash(cr_session*s,const cr_packet*p){if(!account_perm(s,PERM_EMPTY_TRASH))return send_error(s,p->transaction_id,1);DIR*d=opendir(s->server->trash_root);if(!d){if(errno==ENOENT){if(mkdir(s->server->trash_root,0755))return send_error(s,p->transaction_id,1);}else return send_error(s,p->transaction_id,1);}else{struct dirent*de;int fail=0;while((de=readdir(d))){if(de->d_name[0]=='.'&&(!de->d_name[1]||(de->d_name[1]=='.'&&!de->d_name[2])))continue;char child[PATH_MAX];if(join_path_component(child,sizeof(child),s->server->trash_root,de->d_name)||recursive_remove_path(child)){fail=1;break;}}closedir(d);if(fail)return send_error(s,p->transaction_id,1);}return send_task_complete(s,p->transaction_id);}
+static int empty_server_trash(cr_server *server) {
+    DIR *dir = opendir(server->trash_root);
+    if (!dir) {
+        if (errno != ENOENT) return -1;
+        return mkdir(server->trash_root, 0755) && errno != EEXIST ? -1 : 0;
+    }
+    int result = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        char path[PATH_MAX];
+        if (join_path_component(path, sizeof(path), server->trash_root, entry->d_name) || recursive_remove_path(path)) {
+            result = -1;
+            break;
+        }
+    }
+    closedir(dir);
+    return result;
+}
+
+static int handle_empty_trash(cr_session *s, const cr_packet *p) {
+    if (!account_perm(s, PERM_EMPTY_TRASH) || pthread_mutex_trylock(&trash_operation_mutex))
+        return send_error(s, p->transaction_id, 1);
+    int result = empty_server_trash(s->server);
+    pthread_mutex_unlock(&trash_operation_mutex);
+    return result ? send_error(s, p->transaction_id, 1) : send_task_complete(s, p->transaction_id);
+}
 static int handle_search_index_status(cr_session*s,const cr_packet*p){
     if(!account_perm(s,PERM_EDIT_ADVANCED))return send_error(s,p->transaction_id,1);
     int rebuilding=0;
@@ -4868,7 +4980,16 @@ static void *session_main(void*opaque){
     if(s->modern_transport&&send_initial_user_updates(s))goto done;
     send_offline_message_notice(s);broadcast_user_arrived(s);log_msg("User %u logged in from %s using %s",s->user_id,s->peer_ip,s->modern_transport?"AES-256-GCM":"legacy Blowfish");event_msg(s,"session","login","connected");
     while(!s->server->stop&&!s->closed){cr_buffer_init(&plain);if(recv_authenticated_packet(s,&p,&plain)){cr_buffer_free(&plain);break;}if(command_is_user_activity(p.command))mark_user_active(s);int rc=handle_authenticated(s,&p);cr_buffer_free(&plain);if(rc<0)break;}
-done:session_unregister(s);shutdown(s->fd,SHUT_RDWR);close(s->fd);log_msg("Connection from %s closed",s->peer_ip);pthread_mutex_lock(&s->server->mutex);s->finished=1;pthread_mutex_unlock(&s->server->mutex);return NULL;
+done:
+    session_unregister(s);
+    shutdown(s->fd, SHUT_RDWR);
+    if (s->file_delete_thread_started) pthread_join(s->file_delete_thread, NULL);
+    close(s->fd);
+    log_msg("Connection from %s closed", s->peer_ip);
+    pthread_mutex_lock(&s->server->mutex);
+    s->finished = 1;
+    pthread_mutex_unlock(&s->server->mutex);
+    return NULL;
 }
 
 static void send_async_error_to_user(cr_server*s,uint32_t user_id,uint16_t code){pthread_mutex_lock(&s->mutex);cr_session*x=find_session_locked(s,user_id);if(x&&x->authenticated&&!x->closed)send_error(x,0,code);pthread_mutex_unlock(&s->mutex);}

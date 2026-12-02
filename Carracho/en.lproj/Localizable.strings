@@ -867,6 +867,9 @@
 "Posts …" = "Posts …";
 "Preferences…" = "Preferences…";
 "Preparing Quick View…" = "Preparing Quick View…";
+"Showing the first %@ items." = "Showing the first %@ items.";
+"Moving to Server Trash…" = "Moving to Server Trash…";
+"Moved to Server Trash" = "Moved to Server Trash";
 "Preview only — client presentation may vary." = "Preview only — client presentation may vary.";
 "Private" = "Private";
 "Private conversations and offline messages" = "Private conversations and offline messages";

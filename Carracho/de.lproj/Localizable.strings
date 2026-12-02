@@ -247,7 +247,7 @@
 "Classic connections use the normal local File Root." = "Klassische Verbindungen verwenden den normalen lokalen File Root.";
 "Classic connections use this separate local root." = "Klassische Verbindungen verwenden diese separate lokale Wurzel.";
 "Classic flat-news / spam stream" = "Klassische Flat-News / Spam Stream";
-"Clean Up" = "Aufräumen";
+"Clean Up" = "Bereinigen";
 "Clear All" = "Alles löschen";
 "Clear Chat" = "Chat leeren";
 "Clear Chat?" = "Klarer Chat?";
@@ -867,6 +867,9 @@
 "Posts …" = "Beiträge …";
 "Preferences…" = "Einstellungen…";
 "Preparing Quick View…" = "Schnellansicht wird vorbereitet…";
+"Showing the first %@ items." = "Die ersten %@ Objekte werden angezeigt.";
+"Moving to Server Trash…" = "Wird in den Server-Papierkorb verschoben…";
+"Moved to Server Trash" = "In den Server-Papierkorb verschoben";
 "Preview only — client presentation may vary." = "Nur Vorschau - Client-Präsentation kann variieren.";
 "Private" = "Privat";
 "Private conversations and offline messages" = "Private Gespräche und Offline-Nachrichten";

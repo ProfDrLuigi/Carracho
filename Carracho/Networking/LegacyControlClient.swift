@@ -1325,7 +1325,7 @@ final class LegacyControlClient {
             completion(.failure(LegacyControlClientError.invalidInput("Ungültiger Dateipfad."))); return
         }
         sendTaskCompleteRequest(command: LegacyCommand.deleteFile,
-                                fields: [LegacyTLV(type: 1, value: path)], completion: completion)
+                                fields: [LegacyTLV(type: 1, value: path)], timeout: 30 * 60, completion: completion)
     }
 
     func requestFileInfo(path: Data, completion: @escaping (Result<LegacyFileInfoReply, Error>) -> Void) {
@@ -1988,8 +1988,9 @@ final class LegacyControlClient {
     }
 
     private func sendTaskCompleteRequest(command: UInt32, fields: [LegacyTLV],
+                                         timeout: TimeInterval = LegacyControlClient.requestTimeout,
                                          completion: @escaping (Result<Void, Error>) -> Void) {
-        sendRequest(command: command, fields: fields) { result in
+        sendRequest(command: command, fields: fields, timeout: timeout) { result in
             do {
                 let packet = try result.get()
                 guard packet.command == LegacyCommand.taskComplete else {
@@ -2023,6 +2024,7 @@ final class LegacyControlClient {
 
     func sendRequest(command: UInt32,
                      fields: [LegacyTLV],
+                     timeout interval: TimeInterval = LegacyControlClient.requestTimeout,
                      completion: @escaping (Result<LegacyPacket, Error>) -> Void) {
         guard let key = sessionKey, connection != nil, isConnected else {
             completion(.failure(LegacyControlClientError.connectionClosed))
@@ -2037,7 +2039,7 @@ final class LegacyControlClient {
             )))
         }
         pendingRequests[transactionID] = PendingRequest(completion: completion, timeoutWorkItem: timeout)
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.requestTimeout, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: timeout)
         do {
             let frame: Data
             if let modernControlChannel {

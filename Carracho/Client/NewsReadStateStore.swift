@@ -35,6 +35,14 @@ struct NewsReadState: Codable, Equatable {
         seenPostCounts[categoryKey] = seen
     }
 
+    mutating func markAllRead(category: Data, totals: [UInt32: UInt32]) {
+        let categoryKey = Self.categoryKey(category)
+        initializedCategories.insert(categoryKey)
+        seenPostCounts[categoryKey] = Dictionary(uniqueKeysWithValues: totals.map {
+            (Self.threadKey($0.key), $0.value)
+        })
+    }
+
     func unreadCount(category: Data, threadID: UInt32, totalPosts: UInt32) -> Int {
         let categoryKey = Self.categoryKey(category)
         guard initializedCategories.contains(categoryKey) else { return 0 }

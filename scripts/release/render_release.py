@@ -322,11 +322,12 @@ def update_homepage(
     server_build: str,
     summary: str,
     release_highlights: list[str],
+    client_minimum_macos: str = "10.15",
 ) -> None:
     content = path.read_text()
     content = re.sub(
-        r"Carracho(?:\s+release)?\s+[^·<]+\s+·\s+macOS 10\.15\+",
-        f"Carracho release {release_version} · macOS 10.15+",
+        r"Carracho(?:\s+release)?\s+[^·<]+\s+·\s+macOS [0-9.]+\+",
+        f"Carracho release {release_version} · macOS {client_minimum_macos}+",
         content,
         count=1,
     )
@@ -488,6 +489,7 @@ def main() -> None:
     parser.add_argument("--release-version", required=True)
     parser.add_argument("--client-version", required=True)
     parser.add_argument("--client-build", required=True)
+    parser.add_argument("--client-minimum-macos", default="10.15")
     parser.add_argument("--server-version", required=True)
     parser.add_argument("--server-build", required=True)
     parser.add_argument("--notes", type=Path, required=True)
@@ -554,6 +556,7 @@ def main() -> None:
         args.server_build,
         summary,
         highlights(markdown),
+        args.client_minimum_macos,
     )
     update_root_readme(
         args.root_readme,

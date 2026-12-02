@@ -8,7 +8,7 @@
 
 The project takes the ideas that made Carracho distinctive and rebuilds them as a modern application: a single place for persistent server bookmarks, live chat rooms, threaded discussions, file exchange, private conversations, tracker discovery and full server administration.
 
-The macOS client is written in Swift/AppKit and targets macOS 10.15 or newer. A matching server implementation is included for macOS, together with a native headless C server and tracker for Linux.
+The macOS client is written in Swift/AppKit and targets macOS 12 or newer. A matching server implementation is included for macOS, together with a native headless C server and tracker for Linux.
 
 ### Strong authenticated encryption
 
@@ -18,14 +18,14 @@ The modern transport protects far more than login traffic: chat/control packets,
 
 See the collapsible **Security and modern encryption** section below for the protocol details.
 
-### Current release: 1.1.12
+### Current release: 1.1.14
 
-Carracho Client 1.1.12 (build 23) corrects the appearance of settings cards on macOS 10.15 Catalina. Card backgrounds now resolve their colors using the window's appearance, addressing white cards with unreadable light text in the dark Settings window. Server 1.1.8 (build 19) remains the current Server version; this correction requires only the updated Client.
+Carracho Client 1.1.14 (build 25) improves file operations, unread badges, saved server connections and the transfer list. This Client release requires macOS 12 or newer. The current published Server remains 1.1.8 (build 19).
 
-- Client: **1.1.12 (build 23)**
+- Client: **1.1.14 (build 25)**
 - Server: **1.1.8 (build 19)**
 
-The full release notes are available in [`README_1.1.12.md`](README_1.1.12.md).
+The full release notes are available in [`README_1.1.14.md`](README_1.1.14.md).
 
 ## At a glance
 
@@ -863,7 +863,7 @@ xcodebuild -project Carracho.xcodeproj \
 
 For normal development, open `Carracho.xcodeproj` and run the shared **Carracho** scheme.
 
-The project currently targets macOS 10.15 or newer.
+The Client targets macOS 12 or newer.
 
 
 </details>

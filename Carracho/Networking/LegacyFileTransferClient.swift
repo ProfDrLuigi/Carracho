@@ -22,7 +22,7 @@ enum LegacyFileTransferError: Error, LocalizedError {
         case .connectionClosed:
             return "Die Dateitransferverbindung wurde vorzeitig geschlossen."
         case .timedOut:
-            return "Zeitüberschreitung beim Dateitransfer."
+            return "Der Dateitransfer wurde wegen Inaktivität beendet."
         case .invalidRemotePath:
             return "Der Serverpfad ist für einen Carracho-Dateitransfer ungültig."
         case let .invalidTransferRecord(message):
@@ -82,7 +82,7 @@ private final class LegacyTransferUInt64Box {
 }
 
 final class LegacyFileTransferClient {
-    private static let timeout: TimeInterval = 30 * 60
+    private static let inactivityTimeout: TimeInterval = 30 * 60
     private static let ioChunk = 256 * 1024
     private static let folderType: UInt32 = 0x464c4452 // FLDR
     private static let folderCreator: UInt32 = 0x43617253 // CarS
@@ -142,18 +142,18 @@ final class LegacyFileTransferClient {
         task.installCancellationHandler { connection.cancel() }
         let tempURL = LegacyTransferURLBox()
         var finished = false
-        var timeout: DispatchWorkItem!
 
         func finish(_ result: Result<URL, Error>) {
             guard !finished else { return }
             finished = true
-            timeout?.cancel()
+            stream.stopInactivityTimeout()
             task.finish()
             connection.cancel()
             completion(result)
         }
-        timeout = DispatchWorkItem { finish(.failure(LegacyFileTransferError.timedOut)) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout, execute: timeout)
+        stream.startInactivityTimeout(after: Self.inactivityTimeout) {
+            finish(.failure(LegacyFileTransferError.timedOut))
+        }
 
         connection.stateUpdateHandler = { state in
             guard !finished else { return }
@@ -196,12 +196,11 @@ final class LegacyFileTransferClient {
         task.installCancellationHandler { connection.cancel() }
         let stagingURL = LegacyTransferURLBox()
         var finished = false
-        var timeout: DispatchWorkItem!
 
         func finish(_ result: Result<URL, Error>) {
             guard !finished else { return }
             finished = true
-            timeout?.cancel()
+            stream.stopInactivityTimeout()
             task.finish()
             connection.cancel()
             if case let .failure(error) = result,
@@ -215,8 +214,9 @@ final class LegacyFileTransferClient {
             }
             completion(result)
         }
-        timeout = DispatchWorkItem { finish(.failure(LegacyFileTransferError.timedOut)) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout, execute: timeout)
+        stream.startInactivityTimeout(after: Self.inactivityTimeout) {
+            finish(.failure(LegacyFileTransferError.timedOut))
+        }
 
         connection.stateUpdateHandler = { state in
             guard !finished else { return }
@@ -283,17 +283,17 @@ final class LegacyFileTransferClient {
         } catch { completion(.failure(error)); return task }
         task.installCancellationHandler { connection.cancel() }
         var finished = false
-        var timeout: DispatchWorkItem!
         func finish(_ result: Result<Void, Error>) {
             guard !finished else { return }
             finished = true
-            timeout?.cancel()
+            stream.stopInactivityTimeout()
             task.finish()
             connection.cancel()
             completion(result)
         }
-        timeout = DispatchWorkItem { finish(.failure(LegacyFileTransferError.timedOut)) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout, execute: timeout)
+        stream.startInactivityTimeout(after: Self.inactivityTimeout) {
+            finish(.failure(LegacyFileTransferError.timedOut))
+        }
 
         connection.stateUpdateHandler = { state in
             guard !finished else { return }
