@@ -5,6 +5,7 @@ import Security
 struct CarrachoServerTrackerConfiguration: Codable, Equatable {
     var enabled: Bool = false
     var port: UInt16 = LegacyTrackerProtocol.port
+    var approvedEndpoints: [String]?
 }
 
 struct CarrachoHTTPAdminConfiguration: Codable, Equatable {
@@ -548,7 +549,8 @@ final class CarrachoServerService {
     func startConfiguredTracker() throws -> UInt16? {
         guard trackerConfiguration.enabled else { return nil }
         if trackerRuntime.status.isRunning { return trackerRuntime.status.port }
-        return try trackerRuntime.start(port: trackerConfiguration.port)
+        return try trackerRuntime.start(port: trackerConfiguration.port,
+                                        approvedEndpoints: trackerConfiguration.approvedEndpoints ?? [])
     }
 
     func setTrackerEnabled(_ enabled: Bool, manageRuntime: Bool = true) throws {
@@ -561,8 +563,8 @@ final class CarrachoServerService {
         }
         if enabled {
             if manageRuntime {
-                let port = trackerConfiguration.port
-                _ = try trackerRuntime.start(port: port)
+                _ = try trackerRuntime.start(port: trackerConfiguration.port,
+                                             approvedEndpoints: trackerConfiguration.approvedEndpoints ?? [])
             }
             do {
                 var configuration = trackerConfiguration

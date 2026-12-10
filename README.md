@@ -551,13 +551,25 @@ The SQLite databases remain in the fixed `db/` directory beside the server insta
 
 `TrackerLinux/` contains the native tracker service. It is built together with the native server by the Linux build described below, or separately with `make tracker`.
 
-Start the compiled tracker directly with:
+Approve each Carracho server after verifying its operator and listening endpoint. Start the compiled tracker with a comma-separated list of approved IPv4 addresses and control ports:
 
 ```sh
-.build/linux/carracho-tracker --port 6702
+CARRACHO_TRACKER_APPROVED_ENDPOINTS=192.0.2.10:6700,198.51.100.20:6700 \
+  .build/linux/carracho-tracker --port 6702
 ```
 
-Server registrations expire when they are no longer refreshed.
+For a systemd installation, set the same value in a service override created with `sudo systemctl edit carracho-tracker.service`, then restart the tracker:
+
+```ini
+[Service]
+Environment="CARRACHO_TRACKER_APPROVED_ENDPOINTS=192.0.2.10:6700,198.51.100.20:6700"
+```
+
+For the built-in macOS tracker, add `"approvedEndpoints": ["192.0.2.10:6700", "198.51.100.20:6700"]` to `tracker-runtime.json` in the server's data directory while the app or daemon is stopped. Keep the existing `enabled` and `port` settings.
+
+An empty approval list yields an empty server list. Approve the source IPv4 address as seen by the tracker, along with the server's control port. The tracker checks that endpoint's Carracho hello and initial login challenge before listing it. It sends no login and accepts private servers and servers with anonymous access disabled. Registrations expire when they are no longer refreshed.
+
+The Classic protocol has no signed server identity. The endpoint approval is the operator's trust decision, and the handshake confirms that the approved endpoint speaks Carracho.
 
 
 </details>

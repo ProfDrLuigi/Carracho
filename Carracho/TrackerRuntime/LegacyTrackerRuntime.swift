@@ -48,9 +48,13 @@ final class LegacyTrackerRuntime {
     private var registrationFD: Int32 = -1
     private var boundPort: UInt16?
     private var running = false
+    private var runID = UUID()
+    private var approvedEndpoints: Set<Key> = []
     private var registrations: [Key: Registration] = [:]
+    private var pendingRegistrations: [Key: LegacyTrackerServerEntry] = [:]
     private let acceptQueue = DispatchQueue(label: "com.carracho.tracker.accept", qos: .userInitiated)
     private let registrationQueue = DispatchQueue(label: "com.carracho.tracker.registration", qos: .utility)
+    private let verificationQueue = DispatchQueue(label: "com.carracho.tracker.verification", qos: .utility)
     private let cleanupQueue = DispatchQueue(label: "com.carracho.tracker.cleanup", qos: .utility)
     private let timerLock = NSLock()
     private var cleanupTimer: DispatchSourceTimer?
@@ -71,30 +75,41 @@ final class LegacyTrackerRuntime {
     }
 
     @discardableResult
-    func start(port: UInt16 = LegacyTrackerProtocol.port) throws -> UInt16 {
+    func start(port: UInt16 = LegacyTrackerProtocol.port, approvedEndpoints: [String] = []) throws -> UInt16 {
+        let approved = try Set(approvedEndpoints.map { endpoint in
+            let parts = endpoint.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2, let ipv4 = TrackerSocket.ipv4Data(String(parts[0])),
+                  let port = UInt16(parts[1]), port > 0 else {
+                throw LegacyTrackerRuntimeError.protocolFailure("invalid approved server endpoint \(endpoint); expected IPv4:port")
+            }
+            return Key(ipv4: ipv4, port: port)
+        })
         stateLock.lock()
         if running { stateLock.unlock(); throw LegacyTrackerRuntimeError.alreadyRunning }
-        stateLock.unlock()
-
-        let listener = try TrackerSocket.makeListener(port: port)
-        let actualPort = try TrackerSocket.localPort(fd: listener)
+        var listener: Int32 = -1
+        let actualPort: UInt16
         let registrationSocket: Int32
         do {
+            listener = try TrackerSocket.makeListener(port: port)
+            actualPort = try TrackerSocket.localPort(fd: listener)
             registrationSocket = try TrackerSocket.makeDatagramListener(port: actualPort)
         } catch {
             TrackerSocket.shutdownAndClose(listener)
+            stateLock.unlock()
             throw error
         }
-        stateLock.lock()
+        let id = UUID()
+        runID = id
+        self.approvedEndpoints = approved
         listenerFD = listener
         registrationFD = registrationSocket
         boundPort = actualPort
         running = true
         stateLock.unlock()
         emitStatus()
-        log("Tracker listening on TCP/UDP \(actualPort)")
-        acceptQueue.async { [weak self] in self?.acceptLoop(fd: listener) }
-        registrationQueue.async { [weak self] in self?.registrationLoop(fd: registrationSocket) }
+        log("Tracker listening on TCP/UDP \(actualPort) with \(approved.count) approved server endpoints")
+        acceptQueue.async { [weak self, listener] in self?.acceptLoop(fd: listener, runID: id) }
+        registrationQueue.async { [weak self] in self?.registrationLoop(fd: registrationSocket, runID: id) }
         scheduleCleanup()
         return actualPort
     }
@@ -108,6 +123,8 @@ final class LegacyTrackerRuntime {
         listenerFD = -1
         registrationFD = -1
         boundPort = nil
+        registrations.removeAll()
+        pendingRegistrations.removeAll()
         stateLock.unlock()
         cancelCleanup()
         if fd >= 0 { TrackerSocket.shutdownAndClose(fd) }
@@ -143,57 +160,38 @@ final class LegacyTrackerRuntime {
         return removed
     }
 
-    private func acceptLoop(fd: Int32) {
+    private func acceptLoop(fd: Int32, runID: UUID) {
         while true {
-            stateLock.lock(); let shouldRun = running && listenerFD == fd; stateLock.unlock()
+            stateLock.lock(); let shouldRun = running && self.runID == runID; stateLock.unlock()
             guard shouldRun else { return }
             do {
                 let accepted = try TrackerSocket.accept(fd: fd)
                 DispatchQueue.global(qos: .utility).async { [weak self] in
                     defer { TrackerSocket.shutdownAndClose(accepted.fd) }
-                    do { try self?.handleConnection(fd: accepted.fd, peerIP: accepted.peerIP) }
+                    do { try self?.handleConnection(fd: accepted.fd, peerIP: accepted.peerIP, runID: runID) }
                     catch { self?.log("Tracker connection from \(accepted.peerIP) failed: \(error.localizedDescription)") }
                 }
             } catch {
-                stateLock.lock(); let stillRunning = running; stateLock.unlock()
+                stateLock.lock(); let stillRunning = running && self.runID == runID; stateLock.unlock()
                 if stillRunning { log("Tracker accept failed: \(error.localizedDescription)") }
                 return
             }
         }
     }
 
-    private func registrationLoop(fd: Int32) {
+    private func registrationLoop(fd: Int32, runID: UUID) {
         while true {
             stateLock.lock()
-            let shouldRun = running && registrationFD == fd
+            let shouldRun = running && self.runID == runID
             stateLock.unlock()
             guard shouldRun else { return }
             do {
                 let datagram = try TrackerSocket.receiveDatagram(fd: fd, maximumBytes: 256)
                 let registration = try LegacyTrackerRegistration.decode(datagram.data)
-                guard registration.serverName.count <= LegacyTrackerProtocol.maxRegistrationServerNameBytes,
-                      registration.description.count <= LegacyTrackerProtocol.maxRegistrationDescriptionBytes else {
-                    throw LegacyTrackerRuntimeError.protocolFailure("Classic Tracker registration exceeds 40/100-byte text limits")
-                }
-                guard let observedIPv4 = TrackerSocket.ipv4Data(datagram.peerIP) else {
-                    throw LegacyTrackerRuntimeError.protocolFailure("registration peer has no usable IPv4 address")
-                }
-                // Tracker X 1.1.1 treats the UDP source address as authoritative and
-                // overwrites the four IPv4 bytes carried in the CTT payload.
-                let entry = LegacyTrackerServerEntry(ipv4: observedIPv4, port: registration.port,
-                                                     serverName: registration.serverName,
-                                                     description: registration.description,
-                                                     users: registration.users, flags: registration.flags)
-                stateLock.lock()
-                registrations[Key(ipv4: entry.ipv4, port: entry.port)] =
-                    Registration(entry: entry, lastSeen: Date())
-                stateLock.unlock()
-                emitStatus()
-                let name = String(data: entry.serverName, encoding: .macOSRoman) ?? "?"
-                log("Tracker UDP registration updated from \(datagram.peerIP): \(name) (\(entry.users) users)")
+                try verifyRegistration(registration, peerIP: datagram.peerIP, runID: runID)
             } catch {
                 stateLock.lock()
-                let stillRunning = running && registrationFD == fd
+                let stillRunning = running && self.runID == runID
                 stateLock.unlock()
                 if stillRunning {
                     log("Tracker UDP registration failed: \(error.localizedDescription)")
@@ -204,7 +202,7 @@ final class LegacyTrackerRuntime {
         }
     }
 
-    private func handleConnection(fd: Int32, peerIP: String) throws {
+    private func handleConnection(fd: Int32, peerIP: String, runID: UUID) throws {
         let magic = try TrackerSocket.readExactly(fd: fd, count: 4)
         if magic == LegacyTrackerProtocol.queryMagic {
             let operation = try TrackerSocket.readExactly(fd: fd, count: LegacyTrackerProtocol.listQuery.count)
@@ -229,38 +227,62 @@ final class LegacyTrackerRuntime {
             wire.append(try TrackerSocket.readExactly(fd: fd, count: Int(descriptionLength)))
             wire.append(try TrackerSocket.readExactly(fd: fd, count: 6)) // users + flags
             let registration = try LegacyTrackerRegistration.decode(wire)
-            guard registration.serverName.count <= LegacyTrackerProtocol.maxRegistrationServerNameBytes,
-                  registration.description.count <= LegacyTrackerProtocol.maxRegistrationDescriptionBytes else {
-                throw LegacyTrackerRuntimeError.protocolFailure("Classic Tracker registration exceeds 40/100-byte text limits")
-            }
-            guard let observedIPv4 = TrackerSocket.ipv4Data(peerIP) else {
-                throw LegacyTrackerRuntimeError.protocolFailure("registration peer has no usable IPv4 address")
-            }
-            // Across the public Internet, the TCP source is authoritative and prevents a server
-            // from spoofing another public host. With split DNS / NAT hairpinning the tracker may
-            // instead see a private LAN source; in that case the server's discovered public IPv4
-            // is exactly the address clients need and must win over 192.168/10/172.16.
-            let publishedIPv4: Data
-            if !TrackerSocket.isPrivateOrLocalIPv4(observedIPv4) {
-                publishedIPv4 = observedIPv4
-            } else if !TrackerSocket.isPrivateOrLocalIPv4(registration.ipv4) {
-                publishedIPv4 = registration.ipv4
-            } else {
-                publishedIPv4 = registration.ipv4
-            }
-            let entry = LegacyTrackerServerEntry(ipv4: publishedIPv4, port: registration.port,
-                                                 serverName: registration.serverName,
-                                                 description: registration.description,
-                                                 users: registration.users, flags: registration.flags)
-            stateLock.lock()
-            registrations[Key(ipv4: entry.ipv4, port: entry.port)] = Registration(entry: entry, lastSeen: Date())
-            stateLock.unlock()
-            emitStatus()
-            let name = String(data: entry.serverName, encoding: .macOSRoman) ?? "?"
-            log("Tracker registration updated from \(peerIP): \(name) (\(entry.users) users)")
+            try verifyRegistration(registration, peerIP: peerIP, runID: runID)
             return
         }
         throw LegacyTrackerRuntimeError.protocolFailure("unknown tracker magic/version")
+    }
+
+    private func verifyRegistration(_ registration: LegacyTrackerRegistration, peerIP: String, runID: UUID) throws {
+        guard registration.serverName.count <= LegacyTrackerProtocol.maxRegistrationServerNameBytes,
+              registration.description.count <= LegacyTrackerProtocol.maxRegistrationDescriptionBytes else {
+            throw LegacyTrackerRuntimeError.protocolFailure("Classic Tracker registration exceeds 40/100-byte text limits")
+        }
+        guard let ipv4 = TrackerSocket.ipv4Data(peerIP) else {
+            throw LegacyTrackerRuntimeError.protocolFailure("registration peer has no usable IPv4 address")
+        }
+        let key = Key(ipv4: ipv4, port: registration.port)
+        let entry = LegacyTrackerServerEntry(ipv4: ipv4, port: registration.port,
+                                             serverName: registration.serverName, description: registration.description,
+                                             users: registration.users, flags: registration.flags)
+        stateLock.lock()
+        guard running, self.runID == runID, approvedEndpoints.contains(key) else {
+            stateLock.unlock()
+            return
+        }
+        let alreadyPending = pendingRegistrations[key] != nil
+        pendingRegistrations[key] = entry
+        stateLock.unlock()
+        guard !alreadyPending else { return }
+        verificationQueue.async { [weak self] in
+            self?.finishVerification(key: key, peerIP: peerIP, runID: runID)
+        }
+    }
+
+    private func finishVerification(key: Key, peerIP: String, runID: UUID) {
+        stateLock.lock()
+        let shouldVerify = running && self.runID == runID
+        stateLock.unlock()
+        guard shouldVerify else { return }
+        let verified = (try? TrackerSocket.verifyCarrachoServer(host: peerIP, port: key.port)) != nil
+        stateLock.lock()
+        guard running, self.runID == runID, let entry = pendingRegistrations.removeValue(forKey: key) else {
+            stateLock.unlock()
+            return
+        }
+        if verified {
+            registrations[key] = Registration(entry: entry, lastSeen: Date())
+        } else {
+            registrations.removeValue(forKey: key)
+        }
+        stateLock.unlock()
+        emitStatus()
+        if verified {
+            let name = String(data: entry.serverName, encoding: .macOSRoman) ?? "?"
+            log("Tracker registration verified from \(peerIP):\(key.port): \(name) (\(entry.users) users)")
+        } else {
+            log("Tracker registration rejected from \(peerIP):\(key.port): Carracho handshake failed")
+        }
     }
 
     private func scheduleCleanup() {
@@ -291,6 +313,83 @@ private enum TrackerSocket {
     static let streamType = Int32(SOCK_STREAM.rawValue)
     static let datagramType = Int32(SOCK_DGRAM.rawValue)
     #endif
+
+    static func verifyCarrachoServer(host: String, port: UInt16) throws {
+        do {
+            try verifyHandshake(host: host, port: port, clientVersion: CarrachoModernCrypto.clientHelloVersion)
+        } catch {
+            try verifyHandshake(host: host, port: port, clientVersion: 1)
+        }
+    }
+
+    private static func verifyHandshake(host: String, port: UInt16, clientVersion: UInt16) throws {
+        let fd = socket(AF_INET, streamType, 0)
+        guard fd >= 0 else { throw socketError("socket") }
+        defer { closeFD(fd) }
+        #if canImport(Darwin)
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout.size(ofValue: yes)))
+        #endif
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        guard host.withCString({ inet_pton(AF_INET, $0, &address.sin_addr) }) == 1 else {
+            throw LegacyTrackerRuntimeError.protocolFailure("invalid server IPv4 address")
+        }
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw socketError("fcntl") }
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if connected != 0 {
+            guard errno == EINPROGRESS else { throw socketError("connect") }
+            var event = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            var error: Int32 = 0
+            var length = socklen_t(MemoryLayout.size(ofValue: error))
+            guard poll(&event, 1, 1500) == 1,
+                  getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0, error == 0 else {
+                throw LegacyTrackerRuntimeError.socket("server connection failed or timed out")
+            }
+        }
+        guard fcntl(fd, F_SETFL, 0) == 0 else { throw socketError("fcntl") }
+        var timeout = timeval(tv_sec: 1, tv_usec: 500_000)
+        let timeoutSize = socklen_t(MemoryLayout.size(ofValue: timeout))
+        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeoutSize) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, timeoutSize) == 0 else {
+            throw socketError("setsockopt(timeout)")
+        }
+        try writeAll(fd: fd, data: LegacyWire.clientHello(version: clientVersion))
+        let classicHello = LegacyWire.serverHello()
+        let hello = try readProbeBytes(fd: fd, count: classicHello.count)
+        guard hello == classicHello ||
+                (clientVersion == CarrachoModernCrypto.clientHelloVersion &&
+                 hello == LegacyWire.serverHello(version: CarrachoModernCrypto.serverHelloVersion)) else {
+            throw LegacyTrackerRuntimeError.protocolFailure("invalid Carracho server hello")
+        }
+        var frame = try readProbeBytes(fd: fd, count: 4)
+        var cursor = LegacyByteCursor(frame)
+        let length = Int(try cursor.readUInt32BE())
+        guard length > 0, length <= 256, length.isMultiple(of: 8) else {
+            throw LegacyTrackerRuntimeError.protocolFailure("invalid Carracho login challenge length")
+        }
+        frame.append(try readProbeBytes(fd: fd, count: length))
+        let packet = try LegacyControlCodec.decode(frame, key: LegacyAuthentication.initialControlKey)
+        guard packet.command == LegacyCommand.challenge, packet.firstField(type: 1)?.value.count == 12 else {
+            throw LegacyTrackerRuntimeError.protocolFailure("invalid Carracho login challenge")
+        }
+    }
+
+    private static func readProbeBytes(fd: Int32, count: Int) throws -> Data {
+        var data = Data(count: count)
+        let received = data.withUnsafeMutableBytes { raw in
+            recv(fd, raw.baseAddress, count, Int32(MSG_WAITALL))
+        }
+        guard received == count else {
+            throw LegacyTrackerRuntimeError.socket("server closed connection or handshake timed out")
+        }
+        return data
+    }
 
     static func makeListener(port: UInt16) throws -> Int32 {
         let fd = socket(AF_INET, streamType, 0)
@@ -431,17 +530,6 @@ private enum TrackerSocket {
                 offset += n
             }
         }
-    }
-
-    static func isPrivateOrLocalIPv4(_ value: Data) -> Bool {
-        guard value.count == 4 else { return true }
-        let b = [UInt8](value)
-        if b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 { return true }
-        if b[0] == 100 && (64...127).contains(b[1]) { return true }
-        if b[0] == 169 && b[1] == 254 { return true }
-        if b[0] == 172 && (16...31).contains(b[1]) { return true }
-        if b[0] == 192 && b[1] == 168 { return true }
-        return false
     }
 
     static func ipv4Data(_ value: String) -> Data? {

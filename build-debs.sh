@@ -441,7 +441,15 @@ EOF
 Carracho Tracker for Debian
 ===========================
 
-The tracker listens on TCP port 6702 by default.
+The tracker listens on TCP and UDP port 6702 by default.
+
+Create a systemd override with systemctl edit carracho-tracker.service:
+
+  [Service]
+  Environment="CARRACHO_TRACKER_APPROVED_ENDPOINTS=192.0.2.10:6700,198.51.100.20:6700"
+
+Replace the example endpoints with the IPv4 addresses and control ports of
+approved Carracho servers. An empty approval list yields an empty server list.
 
 The service is intentionally not started automatically on first install.
 Start it with:

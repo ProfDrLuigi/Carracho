@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <poll.h>
@@ -12,9 +13,12 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "../ServerLinux/carracho_protocol.h"
 
 #define CARRACHO_TRACKER_DEFAULT_PORT 6702u
 #define CARRACHO_TRACKER_EXPIRATION_SECONDS 600
@@ -23,10 +27,18 @@
 #define CARRACHO_TRACKER_MAX_NAME_LENGTH 40u
 #define CARRACHO_TRACKER_MAX_DESCRIPTION_LENGTH 100u
 #define CARRACHO_TRACKER_MAX_DATAGRAM 256u
+#define CARRACHO_TRACKER_MAX_PENDING 64u
+#define CARRACHO_TRACKER_PROBE_TIMEOUT_MS 1500
 
 static const uint8_t k_query_magic[4] = {'C','T','Q',1};
 static const uint8_t k_registration_magic[4] = {'C','T','T',1};
 static const uint8_t k_list_query[3] = {'Q','L','I'};
+static const char k_carracho_hello[] = "TCPCARRACHO";
+
+typedef struct server_endpoint {
+    uint8_t ipv4[4];
+    uint16_t port;
+} server_endpoint;
 
 typedef struct tracker_registration {
     uint8_t ipv4[4];
@@ -45,6 +57,12 @@ typedef struct tracker_state {
     tracker_registration registrations[CARRACHO_TRACKER_MAX_REGISTRATIONS];
     size_t count;
     unsigned expiration_seconds;
+    server_endpoint approved[CARRACHO_TRACKER_MAX_REGISTRATIONS];
+    size_t approved_count;
+    pthread_cond_t pending_changed;
+    tracker_registration pending[CARRACHO_TRACKER_MAX_PENDING];
+    size_t pending_count;
+    int verification_stopping;
 } tracker_state;
 
 typedef struct connection_ctx {
@@ -56,57 +74,62 @@ typedef struct connection_ctx {
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_listener = -1;
 
-static uint16_t read_be16(const uint8_t *p) {
-    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
-}
-
-static uint32_t read_be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-static void write_be16(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)(v >> 8);
-    p[1] = (uint8_t)v;
-}
-
-static void write_be32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
-
-static int read_exact(int fd, void *buffer, size_t length) {
-    uint8_t *out = buffer;
-    size_t offset = 0;
-    while (offset < length) {
-        ssize_t n = recv(fd, out + offset, length - offset, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        offset += (size_t)n;
+static int connect_for_verification(int fd, const tracker_registration *entry) {
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(entry->port)};
+    memcpy(&address.sin_addr, entry->ipv4, sizeof(entry->ipv4));
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        if (errno != EINPROGRESS) return -1;
+        struct pollfd event = {.fd = fd, .events = POLLOUT};
+        int error;
+        socklen_t length = sizeof(error);
+        if (poll(&event, 1, CARRACHO_TRACKER_PROBE_TIMEOUT_MS) != 1 ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error != 0) return -1;
     }
+    struct timeval timeout = {.tv_sec = 1, .tv_usec = 500000};
+    if (fcntl(fd, F_SETFL, 0) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) return -1;
     return 0;
 }
 
-static int write_all(int fd, const void *buffer, size_t length) {
-    const uint8_t *in = buffer;
-    size_t offset = 0;
-    while (offset < length) {
-#ifdef MSG_NOSIGNAL
-        ssize_t n = send(fd, in + offset, length - offset, MSG_NOSIGNAL);
-#else
-        ssize_t n = send(fd, in + offset, length - offset, 0);
-#endif
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        offset += (size_t)n;
+static int verify_handshake(int fd, unsigned client_version) {
+    uint8_t hello[13];
+    memcpy(hello, k_carracho_hello, sizeof(k_carracho_hello));
+    hello[12] = (uint8_t)client_version;
+    if (cr_write_all(fd, hello, sizeof(hello)) != 0 ||
+        recv(fd, hello, sizeof(hello), MSG_WAITALL) != (ssize_t)sizeof(hello) ||
+        memcmp(hello, k_carracho_hello, sizeof(k_carracho_hello)) != 0 ||
+        (hello[12] != 2 && !(client_version == 2 && hello[12] == 3))) return 0;
+
+    uint8_t header[4], ciphertext[256];
+    if (recv(fd, header, sizeof(header), MSG_WAITALL) != (ssize_t)sizeof(header)) return 0;
+    uint32_t length = cr_read_be32(header);
+    if (length == 0 || length > sizeof(ciphertext) || length % 8 != 0 ||
+        recv(fd, ciphertext, length, MSG_WAITALL) != (ssize_t)length) return 0;
+
+    static const uint8_t key[] = {'Y', 'O', 'Y', 'O'};
+    cr_buffer plaintext;
+    cr_buffer_init(&plaintext);
+    cr_packet packet;
+    int verified = 0;
+    if (cr_decode_control(ciphertext, length, key, sizeof(key), &plaintext) == 0 &&
+        cr_parse_packet(plaintext.data, plaintext.len, &packet, NULL) == 0 && packet.command == 1) {
+        const cr_tlv *challenge = cr_packet_field(&packet, 1);
+        verified = challenge && challenge->length == 12;
+    }
+    cr_buffer_free(&plaintext);
+    return verified;
+}
+
+static int verify_carracho_server(const tracker_registration *entry) {
+    /* Modern-only servers require hello v2. Older Classic servers may require v1. */
+    for (unsigned version = 2; version > 0; --version) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return 0;
+        int verified = connect_for_verification(fd, entry) == 0 && verify_handshake(fd, version);
+        close(fd);
+        if (verified) return 1;
     }
     return 0;
 }
@@ -149,7 +172,7 @@ static int compare_registration(const void *a, const void *b) {
 
 static int handle_query(connection_ctx *ctx) {
     uint8_t operation[3];
-    if (read_exact(ctx->fd, operation, sizeof(operation)) != 0 ||
+    if (cr_read_exact(ctx->fd, operation, sizeof(operation)) != 0 ||
         memcmp(operation, k_list_query, sizeof(operation)) != 0) return -1;
 
     tracker_registration *snapshot = NULL;
@@ -166,8 +189,8 @@ static int handle_query(connection_ctx *ctx) {
     if (count > 1) qsort(snapshot, count, sizeof(*snapshot), compare_registration);
 
     uint8_t count_wire[4];
-    write_be32(count_wire, (uint32_t)count);
-    if (write_all(ctx->fd, count_wire, sizeof(count_wire)) != 0) {
+    cr_write_be32(count_wire, (uint32_t)count);
+    if (cr_write_all(ctx->fd, count_wire, sizeof(count_wire)) != 0) {
         free(snapshot);
         return -1;
     }
@@ -185,15 +208,15 @@ static int handle_query(connection_ctx *ctx) {
         size_t p = 0;
         record[p++] = (uint8_t)payload_length;
         memcpy(record + p, r->ipv4, 4); p += 4;
-        write_be16(record + p, r->port); p += 2;
+        cr_write_be16(record + p, r->port); p += 2;
         record[p++] = r->name_len;
         memcpy(record + p, r->name, r->name_len); p += r->name_len;
         record[p++] = r->description_len;
         memcpy(record + p, r->description, r->description_len); p += r->description_len;
-        write_be16(record + p, r->users); p += 2;
-        write_be32(record + p, r->flags); p += 4;
+        cr_write_be16(record + p, r->users); p += 2;
+        cr_write_be32(record + p, r->flags); p += 4;
         memset(record + p, 0, 4); p += 4;
-        if (write_all(ctx->fd, record, p) != 0) {
+        if (cr_write_all(ctx->fd, record, p) != 0) {
             free(snapshot);
             return -1;
         }
@@ -239,28 +262,90 @@ static int store_registration(tracker_state *state, const tracker_registration *
     return 0;
 }
 
+static int same_endpoint(const tracker_registration *left, const tracker_registration *right) {
+    return left->port == right->port && memcmp(left->ipv4, right->ipv4, 4) == 0;
+}
+
+static int queue_registration(tracker_state *state, const tracker_registration *entry) {
+    size_t i;
+    for (i = 0; i < state->approved_count; ++i) {
+        const server_endpoint *approved = &state->approved[i];
+        if (entry->port == approved->port && memcmp(entry->ipv4, approved->ipv4, 4) == 0) break;
+    }
+    if (i == state->approved_count) return 0;
+
+    pthread_mutex_lock(&state->mutex);
+    for (i = 0; i < state->pending_count; ++i) {
+        if (same_endpoint(&state->pending[i], entry)) break;
+    }
+    if (i == CARRACHO_TRACKER_MAX_PENDING || state->verification_stopping) {
+        pthread_mutex_unlock(&state->mutex);
+        return -1;
+    }
+    state->pending[i] = *entry;
+    if (i == state->pending_count) ++state->pending_count;
+    pthread_cond_signal(&state->pending_changed);
+    pthread_mutex_unlock(&state->mutex);
+    return 0;
+}
+
+static void *verification_main(void *opaque) {
+    tracker_state *state = opaque;
+    for (;;) {
+        pthread_mutex_lock(&state->mutex);
+        while (state->pending_count == 0 && !state->verification_stopping)
+            pthread_cond_wait(&state->pending_changed, &state->mutex);
+        if (state->verification_stopping) {
+            pthread_mutex_unlock(&state->mutex);
+            return NULL;
+        }
+        tracker_registration entry = state->pending[0];
+        --state->pending_count;
+        memmove(state->pending, state->pending + 1, state->pending_count * sizeof(entry));
+        pthread_mutex_unlock(&state->mutex);
+
+        char peer[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, entry.ipv4, peer, sizeof(peer))) strcpy(peer, "unknown");
+        if (verify_carracho_server(&entry)) {
+            entry.last_seen = time(NULL);
+            store_registration(state, &entry, peer);
+            continue;
+        }
+        pthread_mutex_lock(&state->mutex);
+        for (size_t i = 0; i < state->count; ++i) {
+            if (same_endpoint(&state->registrations[i], &entry)) {
+                state->registrations[i] = state->registrations[--state->count];
+                break;
+            }
+        }
+        pthread_mutex_unlock(&state->mutex);
+        char detail[128];
+        snprintf(detail, sizeof(detail), "from %s:%u: Carracho handshake failed", peer, (unsigned)entry.port);
+        log_line("Tracker registration rejected", detail);
+    }
+}
+
 static int handle_registration(connection_ctx *ctx) {
     tracker_registration incoming;
     memset(&incoming, 0, sizeof(incoming));
     uint8_t fixed[6];
-    if (read_exact(ctx->fd, fixed, sizeof(fixed)) != 0) return -1;
-    memcpy(incoming.ipv4, fixed, 4);
-    incoming.port = read_be16(fixed + 4);
+    if (cr_read_exact(ctx->fd, fixed, sizeof(fixed)) != 0) return -1;
+    if (inet_pton(AF_INET, ctx->peer, incoming.ipv4) != 1) return -1;
+    incoming.port = cr_read_be16(fixed + 4);
 
-    if (read_exact(ctx->fd, &incoming.name_len, 1) != 0 ||
+    if (cr_read_exact(ctx->fd, &incoming.name_len, 1) != 0 ||
         incoming.name_len > CARRACHO_TRACKER_MAX_NAME_LENGTH) return -1;
-    if (incoming.name_len && read_exact(ctx->fd, incoming.name, incoming.name_len) != 0) return -1;
-    if (read_exact(ctx->fd, &incoming.description_len, 1) != 0 ||
+    if (incoming.name_len && cr_read_exact(ctx->fd, incoming.name, incoming.name_len) != 0) return -1;
+    if (cr_read_exact(ctx->fd, &incoming.description_len, 1) != 0 ||
         incoming.description_len > CARRACHO_TRACKER_MAX_DESCRIPTION_LENGTH) return -1;
     if (incoming.description_len &&
-        read_exact(ctx->fd, incoming.description, incoming.description_len) != 0) return -1;
+        cr_read_exact(ctx->fd, incoming.description, incoming.description_len) != 0) return -1;
 
     uint8_t tail[6];
-    if (read_exact(ctx->fd, tail, sizeof(tail)) != 0) return -1;
-    incoming.users = read_be16(tail);
-    incoming.flags = read_be32(tail + 2);
-    incoming.last_seen = time(NULL);
-    return store_registration(ctx->state, &incoming, ctx->peer);
+    if (cr_read_exact(ctx->fd, tail, sizeof(tail)) != 0) return -1;
+    incoming.users = cr_read_be16(tail);
+    incoming.flags = cr_read_be32(tail + 2);
+    return queue_registration(ctx->state, &incoming);
 }
 
 static int handle_udp_registration(tracker_state *state, const uint8_t *wire, size_t length,
@@ -276,7 +361,7 @@ static int handle_udp_registration(tracker_state *state, const uint8_t *wire, si
     memcpy(incoming.ipv4, &peer_address->sin_addr, 4);
     p += 4; /* skip the four IPv4 bytes carried in CTT */
     if (p + 2 > length) return -1;
-    incoming.port = read_be16(wire + p);
+    incoming.port = cr_read_be16(wire + p);
     p += 2;
 
     if (p >= length) return -1;
@@ -289,26 +374,21 @@ static int handle_udp_registration(tracker_state *state, const uint8_t *wire, si
     if (p >= length) return -1;
     incoming.description_len = wire[p++];
     if (incoming.description_len > CARRACHO_TRACKER_MAX_DESCRIPTION_LENGTH ||
-        p + incoming.description_len + 6u > length) return -1;
+        p + incoming.description_len + 6u != length) return -1;
     memcpy(incoming.description, wire + p, incoming.description_len);
     p += incoming.description_len;
 
-    incoming.users = read_be16(wire + p);
+    incoming.users = cr_read_be16(wire + p);
     p += 2;
-    incoming.flags = read_be32(wire + p);
-    incoming.last_seen = time(NULL);
-
-    char peer[INET_ADDRSTRLEN];
-    if (!inet_ntop(AF_INET, &peer_address->sin_addr, peer, sizeof(peer)))
-        strcpy(peer, "unknown");
-    return store_registration(state, &incoming, peer);
+    incoming.flags = cr_read_be32(wire + p);
+    return queue_registration(state, &incoming);
 }
 
 static void *connection_main(void *opaque) {
     connection_ctx *ctx = opaque;
     uint8_t magic[4];
     int result = -1;
-    if (read_exact(ctx->fd, magic, sizeof(magic)) == 0) {
+    if (cr_read_exact(ctx->fd, magic, sizeof(magic)) == 0) {
         if (memcmp(magic, k_query_magic, 4) == 0) result = handle_query(ctx);
         else if (memcmp(magic, k_registration_magic, 4) == 0) result = handle_registration(ctx);
     }
@@ -405,10 +485,41 @@ static int parse_port(const char *text, uint16_t *out) {
     return 0;
 }
 
+static int load_approved_endpoints(tracker_state *state) {
+    const char *configured = getenv("CARRACHO_TRACKER_APPROVED_ENDPOINTS");
+    if (!configured || !*configured) return 0;
+    char *endpoints = strdup(configured);
+    if (!endpoints) return -1;
+
+    int result = 0;
+    char *item = endpoints;
+    while (item) {
+        char *next = strchr(item, ',');
+        if (next) *next++ = '\0';
+        char *port = strchr(item, ':');
+        if (!port || state->approved_count == CARRACHO_TRACKER_MAX_REGISTRATIONS) {
+            result = -1;
+            break;
+        }
+        *port++ = '\0';
+        server_endpoint *endpoint = &state->approved[state->approved_count];
+        if (inet_pton(AF_INET, item, endpoint->ipv4) != 1 ||
+            port[strspn(port, "0123456789")] != '\0' || parse_port(port, &endpoint->port) != 0) {
+            result = -1;
+            break;
+        }
+        ++state->approved_count;
+        item = next;
+    }
+    free(endpoints);
+    return result;
+}
+
 static void usage(FILE *stream) {
     fprintf(stream, "Usage: carracho-tracker [--port PORT]\n");
     fprintf(stream, "Default: TCP/UDP 6702. CTT registrations use UDP; CTQ/QLI uses TCP.\n");
     fprintf(stream, "Registrations expire after 600 seconds without refresh.\n");
+    fprintf(stream, "Set CARRACHO_TRACKER_APPROVED_ENDPOINTS to a comma-separated list of approved IPv4:port endpoints.\n");
 }
 
 int main(int argc, char **argv) {
@@ -428,12 +539,15 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    tracker_state state;
-    memset(&state, 0, sizeof(state));
+    /* Detached connection handlers may still be closing when main exits. */
+    static tracker_state state = {
+        .mutex = PTHREAD_MUTEX_INITIALIZER,
+        .pending_changed = PTHREAD_COND_INITIALIZER
+    };
     state.expiration_seconds = CARRACHO_TRACKER_EXPIRATION_SECONDS;
-    if (pthread_mutex_init(&state.mutex, NULL) != 0) {
-        fprintf(stderr, "carracho-tracker: pthread_mutex_init failed\n");
-        return 1;
+    if (load_approved_endpoints(&state) != 0) {
+        fprintf(stderr, "carracho-tracker: invalid CARRACHO_TRACKER_APPROVED_ENDPOINTS, expected IPv4:port entries\n");
+        return 2;
     }
 
     struct sigaction action;
@@ -448,7 +562,6 @@ int main(int argc, char **argv) {
     int listener = make_listener(port, &actual_port);
     if (listener < 0) {
         fprintf(stderr, "carracho-tracker: listen failed: %s\n", strerror(errno));
-        pthread_mutex_destroy(&state.mutex);
         return 1;
     }
     g_listener = listener;
@@ -457,7 +570,6 @@ int main(int argc, char **argv) {
     if (udp_listener < 0) {
         fprintf(stderr, "carracho-tracker: UDP bind failed: %s\n", strerror(errno));
         close(listener);
-        pthread_mutex_destroy(&state.mutex);
         return 1;
     }
 
@@ -466,12 +578,22 @@ int main(int argc, char **argv) {
         fprintf(stderr, "carracho-tracker: cleanup thread failed\n");
         close(udp_listener);
         close(listener);
-        pthread_mutex_destroy(&state.mutex);
+        return 1;
+    }
+
+    pthread_t verification_thread;
+    if (pthread_create(&verification_thread, NULL, verification_main, &state) != 0) {
+        fprintf(stderr, "carracho-tracker: verification thread failed\n");
+        g_stop = 1;
+        close(udp_listener);
+        close(listener);
+        pthread_join(cleanup_thread, NULL);
         return 1;
     }
 
     char ready[96];
-    snprintf(ready, sizeof(ready), "TCP/UDP port=%u", (unsigned)actual_port);
+    snprintf(ready, sizeof(ready), "TCP/UDP port=%u, %zu approved endpoints",
+             (unsigned)actual_port, state.approved_count);
     log_line("Carracho tracker ready", ready);
 
     while (!g_stop) {
@@ -536,8 +658,12 @@ int main(int argc, char **argv) {
     shutdown(listener, SHUT_RDWR);
     close(listener);
     close(udp_listener);
+    pthread_mutex_lock(&state.mutex);
+    state.verification_stopping = 1;
+    pthread_cond_signal(&state.pending_changed);
+    pthread_mutex_unlock(&state.mutex);
+    pthread_join(verification_thread, NULL);
     pthread_join(cleanup_thread, NULL);
-    pthread_mutex_destroy(&state.mutex);
     log_line("Tracker stopped", NULL);
     return 0;
 }
