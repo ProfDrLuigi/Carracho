@@ -359,6 +359,7 @@ final class ServerFileSearchIndex {
 
     private func insert(path: Data, name: Data, nameSearch: String, commentSearch: String,
                         isFolder: Bool, size: UInt32, timestamp: UInt32, db: OpaquePointer?) throws {
+        let existingID = try entryID(for: path, db: db)
         var statement: OpaquePointer?
         try prepare(db, """
             INSERT INTO entries(path,name,name_search,comment_search,is_folder,size,timestamp)
@@ -381,24 +382,15 @@ final class ServerFileSearchIndex {
         try bindInt64(statement, 7, Int64(timestamp))
         guard sqlite3_step(statement) == SQLITE_DONE else { throw sqliteError(db) }
 
-        var lookup: OpaquePointer?
-        try prepare(db, "SELECT id FROM entries WHERE path=?", &lookup)
-        try bindBlob(lookup, 1, path)
-        guard sqlite3_step(lookup) == SQLITE_ROW else {
-            sqlite3_finalize(lookup)
-            throw sqliteError(db)
+        let entryID = existingID ?? sqlite3_last_insert_rowid(db)
+        if existingID != nil {
+            // The posting table is keyed by term first. A new row has no postings to remove.
+            var delete: OpaquePointer?
+            try prepare(db, "DELETE FROM trigrams WHERE entry_id=?", &delete)
+            defer { sqlite3_finalize(delete) }
+            try bindInt64(delete, 1, entryID)
+            guard sqlite3_step(delete) == SQLITE_DONE else { throw sqliteError(db) }
         }
-        let entryID = sqlite3_column_int64(lookup, 0)
-        sqlite3_finalize(lookup)
-
-        var delete: OpaquePointer?
-        try prepare(db, "DELETE FROM trigrams WHERE entry_id=?", &delete)
-        try bindInt64(delete, 1, entryID)
-        guard sqlite3_step(delete) == SQLITE_DONE else {
-            sqlite3_finalize(delete)
-            throw sqliteError(db)
-        }
-        sqlite3_finalize(delete)
 
         let grams = Self.indexTerms(nameSearch)
         if !grams.isEmpty {
@@ -411,6 +403,18 @@ final class ServerFileSearchIndex {
                 try bindInt64(gramStatement, 2, entryID)
                 guard sqlite3_step(gramStatement) == SQLITE_DONE else { throw sqliteError(db) }
             }
+        }
+    }
+
+    private func entryID(for path: Data, db: OpaquePointer?) throws -> Int64? {
+        var lookup: OpaquePointer?
+        try prepare(db, "SELECT id FROM entries WHERE path=?", &lookup)
+        defer { sqlite3_finalize(lookup) }
+        try bindBlob(lookup, 1, path)
+        switch sqlite3_step(lookup) {
+        case SQLITE_ROW: return sqlite3_column_int64(lookup, 0)
+        case SQLITE_DONE: return nil
+        default: throw sqliteError(db)
         }
     }
 

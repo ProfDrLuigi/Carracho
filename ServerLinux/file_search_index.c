@@ -194,7 +194,22 @@ static int insert_entry_locked(cr_file_search_index *idx, const uint8_t *path,
 
   sqlite3_stmt *st = NULL;
   sqlite3_int64 entry_id = 0;
+  int existing_entry = 0;
   int rc = -1;
+  if (sqlite3_prepare_v2(idx->db, "SELECT id FROM entries WHERE path=?", -1,
+                         &st, NULL) != SQLITE_OK)
+    goto done;
+  sqlite3_bind_blob(st, 1, path, (int)pl, SQLITE_TRANSIENT);
+  int lookup = sqlite3_step(st);
+  if (lookup == SQLITE_ROW) {
+    existing_entry = 1;
+    entry_id = sqlite3_column_int64(st, 0);
+  } else if (lookup != SQLITE_DONE) {
+    goto done;
+  }
+  sqlite3_finalize(st);
+  st = NULL;
+
   if (sqlite3_prepare_v2(
           idx->db,
           "INSERT INTO entries(path,name,name_search,comment_search,is_folder,size,timestamp) "
@@ -217,24 +232,20 @@ static int insert_entry_locked(cr_file_search_index *idx, const uint8_t *path,
   sqlite3_finalize(st);
   st = NULL;
 
-  if (sqlite3_prepare_v2(idx->db, "SELECT id FROM entries WHERE path=?", -1,
-                         &st, NULL) != SQLITE_OK)
-    goto done;
-  sqlite3_bind_blob(st, 1, path, (int)pl, SQLITE_TRANSIENT);
-  if (sqlite3_step(st) != SQLITE_ROW)
-    goto done;
-  entry_id = sqlite3_column_int64(st, 0);
-  sqlite3_finalize(st);
-  st = NULL;
-
-  if (sqlite3_prepare_v2(idx->db, "DELETE FROM trigrams WHERE entry_id=?", -1,
-                         &st, NULL) != SQLITE_OK)
-    goto done;
-  sqlite3_bind_int64(st, 1, entry_id);
-  if (sqlite3_step(st) != SQLITE_DONE)
-    goto done;
-  sqlite3_finalize(st);
-  st = NULL;
+  if (existing_entry) {
+    /* The posting table is keyed by term first. Only scan it for a path
+       collision, when this entry may have old postings to remove. */
+    if (sqlite3_prepare_v2(idx->db, "DELETE FROM trigrams WHERE entry_id=?", -1,
+                           &st, NULL) != SQLITE_OK)
+      goto done;
+    sqlite3_bind_int64(st, 1, entry_id);
+    if (sqlite3_step(st) != SQLITE_DONE)
+      goto done;
+    sqlite3_finalize(st);
+    st = NULL;
+  } else {
+    entry_id = sqlite3_last_insert_rowid(idx->db);
+  }
 
   size_t fn = strlen(fold);
   if (fn >= 2) {
@@ -275,6 +286,14 @@ static int visited_add(cr_index_visited *visited,const struct stat *st){
 }
 
 static int scan_item_locked(cr_file_search_index *idx,const char *fs,const uint8_t *path,size_t pl,cr_file_metadata_store *metadata,const cr_search_index_exclusions *exclusions,cr_index_visited *visited,int recurse,const volatile sig_atomic_t *stop);
+
+static int compare_child_names(const void *left, const void *right) {
+  const char *a = *(const char *const *)left;
+  const char *b = *(const char *const *)right;
+  int folded = strcasecmp(a, b);
+  return folded ? folded : strcmp(a, b);
+}
+
 static int scan_children_locked(cr_file_search_index *idx, const char *dir,
                                 const uint8_t *parent, size_t pl,
                                 cr_file_metadata_store *metadata,
@@ -317,18 +336,8 @@ static int scan_children_locked(cr_file_search_index *idx, const char *dir,
   closedir(d);
   if (rc)
     goto done;
-  for (size_t i = 0; i < count; i++) {
-    if (stop && *stop) {
-      rc = -2;
-      goto done;
-    }
-    for (size_t j = i + 1; j < count; j++)
-      if (strcasecmp(names[i], names[j]) > 0) {
-        char *t = names[i];
-        names[i] = names[j];
-        names[j] = t;
-      }
-  }
+  if (count > 1)
+    qsort(names, count, sizeof(*names), compare_child_names);
   for (size_t i = 0; i < count && !rc; i++) {
     if (stop && *stop) {
       rc = -2;
@@ -448,8 +457,10 @@ int cr_file_search_index_rebuild_interruptible(
            "INSERT INTO index_meta(key,value) VALUES('schedule_anchor_unix',%lld) "
            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
            rebuilt_at,rebuilt_at);
-  if (exec_sql(idx->db, meta_sql) || exec_sql(idx->db, "COMMIT"))
+  if (exec_sql(idx->db, meta_sql) || exec_sql(idx->db, "COMMIT")) {
+    exec_sql(idx->db, "ROLLBACK");
     goto done;
+  }
   /* Reclaim substantial stale index space, then truncate the rebuild WAL. */
   compact_after_full_rebuild(idx->db);
   rc = 0;
